@@ -1912,9 +1912,9 @@ static void boot_on_render(void *user, twd_gfx_device_t *gfx) {
         (void)twd_font_draw_text(gfx, hdr_font, pad, pad, hdr_scale, k_white, label);
         if (strcmp(label, "ui_boot.scene") == 0 && st->menu_btn_count == 0u) {
 #ifdef __ANDROID__
-            const char *boot_prompt = "TAP ANYWHERE TO START";
+            const char *boot_prompt = "Tap Anywhere to Start";
 #else
-            const char *boot_prompt = "PRESS ENTER OR CLICK TO START";
+            const char *boot_prompt = "Press Enter or Click to Start";
 #endif
             float psc = ((menu_font == &st->menu_font) ? 0.85f : 1.0f) * uis;
             float tw = twd_font_measure_text(menu_font, psc, boot_prompt);
