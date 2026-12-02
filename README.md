@@ -19,11 +19,7 @@ in [runtime/](runtime/) rather than manually decompiled.
 
 ## Status
 
-**The game is not playable on Android yet.** Runtime import coverage sits at **`439 / 556` PE
-imports (`78.96%`, milestone `5 of 5: Audio & GameLoop`)** via the Vulkan/GLES D3D11 shim, input,
-media, and filesystem layers in [runtime/](runtime/); see [BOOT_TRACE.md](docs/BOOT_TRACE.md) for
-the main-menu critical path and [STATUS.md](STATUS.md) for live numbers (with middleware/CRT excluded
-from the decompilation denominator).
+**Full episode gameplay on Android is still in progress, while the native Android runtime boots, renders, and plays audio on device.** Runtime PE import coverage is **`556 / 556` (`100.00%`: `138` bundled + `418` runtime, milestone `5 of 5: Audio & GameLoop`, `reached_loop`)** via the Vulkan/GLES3 D3D11 shim, AAudio + pure-C Vorbis `FSB5` audio decoder, font/text rasterizer, input, and `TTARCH2` filesystem layers in [runtime/](runtime/); see [BOOT_TRACE.md](docs/BOOT_TRACE.md) for the main-menu critical path and [STATUS.md](STATUS.md) for live decompilation numbers (with middleware/CRT excluded from the decompilation denominator).
 
 [![functions verified](https://deadman30.github.io/TWD-Final/badge-verified.svg)](STATUS.md)
 [![functions replaced](https://deadman30.github.io/TWD-Final/badge-replaced.svg)](STATUS.md)
@@ -36,10 +32,7 @@ from the decompilation denominator).
 
 ## Try it
 
-Once the native Android runtime and initial engine layers are implemented, building will target
-Android (Android NDK / CMake, Vulkan / OpenGL ES, AAudio) alongside a Windows/PC verification
-harness, using assets from your own PC copy placed in `game/` (which is git-ignored). See
-[docs/OVERVIEW.md](docs/OVERVIEW.md) for the planned architecture and repository layout.
+Building targets both **Android `arm64-v8a`** (Android NDK / CMake, OpenGL ES 3.0, AAudio via `android/` and `.tools/android/build_apk.ps1`) and a **Windows/PC host harness** (`twd_boot` / `test_runtime` via CMake), using archives from your own legal PC copy in `game/` (which is git-ignored). See [docs/OVERVIEW.md](docs/OVERVIEW.md) for the architecture and repository layout.
 
 ## Help out
 

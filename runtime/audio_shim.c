@@ -9,6 +9,7 @@
  * host PC, headless CI tests, and Android arm64-v8a.
  */
 #include "twd_runtime.h"
+#include "twd_vorbis.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -61,6 +62,8 @@ struct twd_audio_bank {
     char name[128];
     twd_audio_system_t *sys;
     void *native_bank;
+    uint8_t *fsb_data;
+    size_t fsb_size;
     uint32_t native_event_count;
 };
 
@@ -103,6 +106,7 @@ struct twd_audio_event_instance {
 
 struct twd_audio_sound {
     int in_use;
+    twd_audio_system_t *sys;
     uint32_t channels;
     uint32_t sample_rate;
     uint32_t num_frames;
@@ -114,6 +118,7 @@ struct twd_audio_channel {
     int in_use;
     int playing;
     int paused;
+    twd_audio_system_t *sys;
     twd_audio_sound_t *sound;
     twd_audio_bus_t *bus;
     uint64_t frame_cursor_fp; /* 32.32 fixed-point frame cursor for pitch support */
@@ -131,11 +136,39 @@ struct twd_audio_system {
     uint64_t update_count;
     uint64_t mixed_frames;
     float listener_pos[3];
+    twd_mutex_t mix_mtx;
+    int mix_mtx_init;
+    int output_active;
+    int output_paused;
     void *native_studio;
     void *native_core;
     void *voice_sound;
     void *voice_channel;
+    twd_audio_sound_t *sw_voice_sound;
+    twd_audio_channel_t *sw_voice_channel;
+    twd_audio_sound_t *sw_music_sound;
+    twd_audio_channel_t *sw_music_channel;
     uint32_t voice_play_count;
+#ifdef __ANDROID__
+    void *aaudio_lib;
+    void *aaudio_stream;
+    int32_t (*fn_aa_stop)(void *stream);
+    int32_t (*fn_aa_start)(void *stream);
+    int32_t (*fn_aa_pause)(void *stream);
+    int32_t (*fn_aa_close)(void *stream);
+#endif
+#ifdef _WIN32
+    void *winmm_lib;
+    void *h_wave_out;
+    uint32_t (*fn_wo_close)(void *hwo);
+    uint32_t (*fn_wo_reset)(void *hwo);
+    uint32_t (*fn_wo_prep)(void *hwo, void *whdr, uint32_t sz);
+    uint32_t (*fn_wo_unprep)(void *hwo, void *whdr, uint32_t sz);
+    uint32_t (*fn_wo_write)(void *hwo, void *whdr, uint32_t sz);
+    int16_t *wo_pcm[4];
+    uint8_t wo_hdr[4][64];
+    int wo_hdr_ready[4];
+#endif
     fmod_st_release_fn fn_studio_release;
     fmod_st_update_fn fn_studio_update;
     fmod_st_loadbankmem_fn fn_load_bank_mem;
@@ -179,9 +212,17 @@ static void copy_str_safe(char *dst, size_t cap, const char *src) {
     dst[len] = '\0';
 }
 
+static uint16_t rd_au_u16(const uint8_t *p) {
+    return (uint16_t)p[0] | (uint16_t)((uint16_t)p[1] << 8u);
+}
+
 static uint32_t rd_au_u32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t rd_au_u64(const uint8_t *p) {
+    return (uint64_t)rd_au_u32(p) | ((uint64_t)rd_au_u32(p + 4u) << 32u);
 }
 
 static void probe_native_audio_libs(const char *studio_path, const char *core_path) {
@@ -202,6 +243,7 @@ static void probe_native_audio_libs(const char *studio_path, const char *core_pa
 #elif defined(__ANDROID__)
     if (!g_fmod_core_lib) g_fmod_core_lib = twd_dynlib_open("libfmod.so");
     if (!g_fmod_studio_lib) g_fmod_studio_lib = twd_dynlib_open("libfmodstudio.so");
+    if (!g_os_audio_lib) g_os_audio_lib = twd_dynlib_open("libaaudio.so");
     if (!g_os_audio_lib) g_os_audio_lib = twd_dynlib_open("libOpenSLES.so");
 #else
     if (!g_fmod_core_lib) g_fmod_core_lib = twd_dynlib_open("libfmod.so");
@@ -259,12 +301,23 @@ static twd_audio_bus_t *ensure_bus(twd_audio_system_t *sys, const char *path) {
     return NULL;
 }
 
+static void audio_lock(twd_audio_system_t *sys) {
+    if (sys && sys->mix_mtx_init) twd_mutex_lock(&sys->mix_mtx);
+}
+
+static void audio_unlock(twd_audio_system_t *sys) {
+    if (sys && sys->mix_mtx_init) twd_mutex_unlock(&sys->mix_mtx);
+}
+
 twd_audio_system_t *twd_audio_system_create(void) {
     twd_audio_system_t *sys = (twd_audio_system_t *)calloc(1u, sizeof(twd_audio_system_t));
     if (!sys) return NULL;
     sys->magic = TWD_AUDIO_SYS_MAGIC;
     sys->sample_rate = 48000u;
     sys->max_channels = 64u;
+    if (twd_mutex_init(&sys->mix_mtx) == 0) {
+        sys->mix_mtx_init = 1;
+    }
     ensure_bus(sys, "bus:/");
     ensure_bus(sys, "bus:/Music");
     ensure_bus(sys, "bus:/SFX");
@@ -351,7 +404,24 @@ static void release_voice_slot(twd_audio_system_t *sys) {
 
 void twd_audio_system_release(twd_audio_system_t *sys) {
     if (!sys) return;
+    twd_audio_output_stop(sys);
     release_voice_slot(sys);
+    if (sys->sw_voice_channel) {
+        (void)twd_audio_channel_stop(sys->sw_voice_channel);
+        sys->sw_voice_channel = NULL;
+    }
+    if (sys->sw_voice_sound) {
+        twd_audio_sound_release(sys->sw_voice_sound);
+        sys->sw_voice_sound = NULL;
+    }
+    if (sys->sw_music_channel) {
+        (void)twd_audio_channel_stop(sys->sw_music_channel);
+        sys->sw_music_channel = NULL;
+    }
+    if (sys->sw_music_sound) {
+        twd_audio_sound_release(sys->sw_music_sound);
+        sys->sw_music_sound = NULL;
+    }
     for (uint32_t i = 0u; i < TWD_AUDIO_MAX_INSTANCES; ++i) {
         if (sys->instances[i].in_use && sys->instances[i].native_inst) {
             if (sys->fn_evinst_stop) (void)sys->fn_evinst_stop(sys->instances[i].native_inst, 1);
@@ -360,8 +430,12 @@ void twd_audio_system_release(twd_audio_system_t *sys) {
         }
     }
     for (uint32_t i = 0u; i < TWD_AUDIO_MAX_BANKS; ++i) {
-        if (sys->banks[i].in_use && sys->banks[i].native_bank) {
-            if (sys->fn_bank_unload) (void)sys->fn_bank_unload(sys->banks[i].native_bank);
+        if (sys->banks[i].in_use) {
+            if (sys->banks[i].native_bank && sys->fn_bank_unload) {
+                (void)sys->fn_bank_unload(sys->banks[i].native_bank);
+            }
+            free(sys->banks[i].fsb_data);
+            sys->banks[i].fsb_data = NULL;
             sys->banks[i].native_bank = NULL;
         }
     }
@@ -375,6 +449,10 @@ void twd_audio_system_release(twd_audio_system_t *sys) {
             sys->sounds[i].pcm = NULL;
             sys->sounds[i].in_use = 0;
         }
+    }
+    if (sys->mix_mtx_init) {
+        twd_mutex_destroy(&sys->mix_mtx);
+        sys->mix_mtx_init = 0;
     }
     memset(sys, 0, sizeof(*sys));
     free(sys);
@@ -426,6 +504,215 @@ int twd_audio_system_update(twd_audio_system_t *sys, uint32_t dt_ms) {
     return 0;
 }
 
+static int find_embedded_fsb5(const uint8_t *buf, size_t len, size_t *out_off, uint32_t *out_nsub) {
+    if (!buf || len < 60u) return -1;
+    if (memcmp(buf, "FSB5", 4u) == 0) {
+        uint32_t nsub = rd_au_u32(buf + 8u);
+        if (out_off) *out_off = 0u;
+        if (out_nsub) *out_nsub = nsub;
+        return 0;
+    }
+    if (len >= 12u && memcmp(buf, "RIFF", 4u) == 0) {
+        size_t pos = 12u;
+        while (pos + 8u <= len) {
+            uint32_t csz = rd_au_u32(buf + pos + 4u);
+            size_t pay = pos + 8u;
+            size_t pay_end = ((size_t)csz <= len - pay) ? (pay + (size_t)csz) : len;
+            if (memcmp(buf + pos, "SND ", 4u) == 0 || memcmp(buf + pos, "FSB5", 4u) == 0) {
+                for (size_t k = pay; k + 60u <= pay_end; k += 2u) {
+                    if (buf[k] == 'F' && buf[k + 1u] == 'S' && buf[k + 2u] == 'B' && buf[k + 3u] == '5') {
+                        uint32_t nsub = rd_au_u32(buf + k + 8u);
+                        if (out_off) *out_off = k;
+                        if (out_nsub) *out_nsub = nsub;
+                        return 0;
+                    }
+                }
+            }
+            size_t step = 8u + (((size_t)csz + 1u) & ~(size_t)1u);
+            if (step < 8u || pos + step > len) break;
+            pos += step;
+        }
+    }
+    return -1;
+}
+
+static int16_t pcm_from_f32(const uint8_t *p) {
+    float v = 0.0f;
+    memcpy(&v, p, sizeof(v));
+    if (v >= 1.0f) return 32767;
+    if (v <= -1.0f) return -32768;
+    return (int16_t)(v * 32767.0f);
+}
+
+static twd_audio_sound_t *decode_wav_to_sound(
+    twd_audio_system_t *sys, const uint8_t *buf, size_t len, int loop) {
+    if (!sys || !buf || len < 44u || memcmp(buf, "RIFF", 4u) != 0 || memcmp(buf + 8u, "WAVE", 4u) != 0) {
+        return NULL;
+    }
+    uint16_t fmt_tag = 0u, ch = 0u, bits = 0u;
+    uint32_t rate = 0u;
+    const uint8_t *pcm_ptr = NULL;
+    size_t pcm_bytes = 0u;
+    size_t pos = 12u;
+    while (pos + 8u <= len) {
+        uint32_t csz = rd_au_u32(buf + pos + 4u);
+        size_t pay = pos + 8u;
+        size_t avail = (csz <= len - pay) ? (size_t)csz : (len - pay);
+        if (memcmp(buf + pos, "fmt ", 4u) == 0 && avail >= 16u) {
+            fmt_tag = rd_au_u16(buf + pay);
+            ch = rd_au_u16(buf + pay + 2u);
+            rate = rd_au_u32(buf + pay + 4u);
+            bits = rd_au_u16(buf + pay + 14u);
+            if (fmt_tag == 0xFFFEu && avail >= 40u) {
+                fmt_tag = rd_au_u16(buf + pay + 24u);
+            }
+        } else if (memcmp(buf + pos, "data", 4u) == 0) {
+            pcm_ptr = buf + pay;
+            pcm_bytes = avail;
+        }
+        size_t step = 8u + (((size_t)csz + 1u) & ~(size_t)1u);
+        if (step < 8u || pos + step > len) break;
+        pos += step;
+    }
+    if (!pcm_ptr || pcm_bytes == 0u || (ch != 1u && ch != 2u) || rate == 0u) return NULL;
+    if ((fmt_tag != 1u && fmt_tag != 3u) || (bits != 8u && bits != 16u && bits != 24u && bits != 32u)) {
+        return NULL;
+    }
+    size_t bps = (size_t)(bits / 8u);
+    size_t frame_bytes = (size_t)ch * bps;
+    uint32_t nframes = (uint32_t)(pcm_bytes / frame_bytes);
+    if (nframes == 0u) return NULL;
+    int16_t *samples = (int16_t *)malloc((size_t)nframes * (size_t)ch * sizeof(int16_t));
+    if (!samples) return NULL;
+    size_t total = (size_t)nframes * (size_t)ch;
+    for (size_t i = 0u; i < total; ++i) {
+        const uint8_t *sp = pcm_ptr + i * bps;
+        if (fmt_tag == 3u && bits == 32u) {
+            samples[i] = pcm_from_f32(sp);
+        } else if (bits == 8u) {
+            samples[i] = (int16_t)(((int32_t)sp[0] - 128) << 8);
+        } else if (bits == 16u) {
+            samples[i] = (int16_t)((uint16_t)sp[0] | ((uint16_t)sp[1] << 8u));
+        } else if (bits == 24u) {
+            samples[i] = (int16_t)((uint16_t)sp[1] | ((uint16_t)sp[2] << 8u));
+        } else {
+            samples[i] = (int16_t)((uint16_t)sp[2] | ((uint16_t)sp[3] << 8u));
+        }
+    }
+    twd_audio_sound_t *snd = twd_audio_create_sound_pcm16(sys, samples, nframes, ch, rate, loop);
+    free(samples);
+    return snd;
+}
+
+static twd_audio_sound_t *decode_fsb5_subsound_to_sound(
+    twd_audio_system_t *sys, const uint8_t *b, size_t len, uint32_t sub_idx, int loop) {
+    if (!sys || !b || len < 60u || memcmp(b, "FSB5", 4u) != 0) return NULL;
+    uint32_t ver = rd_au_u32(b + 4u);
+    uint32_t nsub = rd_au_u32(b + 8u);
+    uint32_t shdr_sz = rd_au_u32(b + 12u);
+    uint32_t name_sz = rd_au_u32(b + 16u);
+    uint32_t data_sz = rd_au_u32(b + 20u);
+    uint32_t mode = rd_au_u32(b + 24u);
+    if (sub_idx >= nsub) return NULL;
+    size_t hdr_base = (ver == 0u) ? 64u : 60u;
+    if (len < hdr_base || (size_t)shdr_sz > len - hdr_base) return NULL;
+    size_t data_base = hdr_base + (size_t)shdr_sz + (size_t)name_sz;
+    if (data_base >= len) return NULL;
+    size_t avail_data = len - data_base;
+    if ((size_t)data_sz < avail_data) avail_data = (size_t)data_sz;
+
+    static const uint32_t k_fsb_freq[16] = {
+        0u, 8000u, 11000u, 11025u, 16000u, 22050u, 24000u, 32000u,
+        44100u, 48000u, 96000u, 48000u, 48000u, 48000u, 48000u, 48000u
+    };
+    uint32_t freq = 48000u;
+    uint32_t ch = 1u;
+    uint64_t data_off = 0ULL;
+    uint64_t next_off = (uint64_t)avail_data;
+    uint64_t sample_cnt = 0ULL;
+    uint32_t vorbis_crc32 = 0u;
+    size_t pos = hdr_base;
+    size_t shdr_end = hdr_base + (size_t)shdr_sz;
+    for (uint32_t i = 0u; i < nsub && pos + 8u <= shdr_end; ++i) {
+        uint64_t sh = rd_au_u64(b + pos);
+        pos += 8u;
+        int has_extra = (int)(sh & 1ULL);
+        uint32_t fidx = (uint32_t)((sh >> 1) & 0xFULL);
+        uint32_t sch = (sh & (1ULL << 5)) ? 2u : 1u;
+        uint64_t soff = ((sh >> 7) & ((1ULL << 27) - 1ULL)) * 16ULL;
+        uint64_t scnt = (sh >> 34) & ((1ULL << 30) - 1ULL);
+        uint32_t sf = k_fsb_freq[fidx];
+        uint32_t scrc = 0u;
+        if (sf == 0u) sf = 48000u;
+        while (has_extra && pos + 4u <= shdr_end) {
+            uint32_t c = rd_au_u32(b + pos);
+            pos += 4u;
+            has_extra = (int)(c & 1u);
+            uint32_t csz = (c >> 1) & 0xFFFFFFu;
+            uint32_t ctype = (c >> 25) & 0x7Fu;
+            if (ctype == 1u && csz >= 1u && pos + 1u <= shdr_end) {
+                uint8_t ec = b[pos];
+                if (ec == 1u || ec == 2u) sch = ec;
+            } else if (ctype == 2u && csz >= 4u && pos + 4u <= shdr_end) {
+                uint32_t ef = rd_au_u32(b + pos);
+                if (ef >= 4000u && ef <= 192000u) sf = ef;
+            } else if (ctype == 11u && csz >= 4u && pos + 4u <= shdr_end) {
+                scrc = rd_au_u32(b + pos);
+            }
+            if (csz > shdr_end - pos) break;
+            pos += csz;
+        }
+        if (i == sub_idx) {
+            freq = sf;
+            ch = sch;
+            data_off = soff;
+            sample_cnt = scnt;
+            vorbis_crc32 = scrc;
+        } else if (i == sub_idx + 1u) {
+            next_off = soff;
+            break;
+        }
+    }
+    if (data_off >= avail_data || next_off <= data_off) return NULL;
+    if (next_off > avail_data) next_off = avail_data;
+    const uint8_t *pay = b + data_base + (size_t)data_off;
+    size_t pay_sz = (size_t)(next_off - data_off);
+
+    if (mode >= 1u && mode <= 5u) {
+        size_t bps = (mode == 1u) ? 1u : ((mode == 2u) ? 2u : ((mode == 3u) ? 3u : 4u));
+        size_t frame_bytes = (size_t)ch * bps;
+        uint32_t max_frames = (uint32_t)(pay_sz / frame_bytes);
+        uint32_t nframes = (sample_cnt > 0ULL && sample_cnt < max_frames) ? (uint32_t)sample_cnt : max_frames;
+        if (nframes == 0u) return NULL;
+        int16_t *samples = (int16_t *)malloc((size_t)nframes * (size_t)ch * sizeof(int16_t));
+        if (!samples) return NULL;
+        size_t total = (size_t)nframes * (size_t)ch;
+        for (size_t i = 0u; i < total; ++i) {
+            const uint8_t *sp = pay + i * bps;
+            if (mode == 1u) samples[i] = (int16_t)(((int32_t)sp[0] - 128) << 8);
+            else if (mode == 2u) samples[i] = (int16_t)((uint16_t)sp[0] | ((uint16_t)sp[1] << 8u));
+            else if (mode == 3u) samples[i] = (int16_t)((uint16_t)sp[1] | ((uint16_t)sp[2] << 8u));
+            else if (mode == 4u) samples[i] = (int16_t)((uint16_t)sp[2] | ((uint16_t)sp[3] << 8u));
+            else samples[i] = pcm_from_f32(sp);
+        }
+        twd_audio_sound_t *snd = twd_audio_create_sound_pcm16(sys, samples, nframes, ch, freq, loop);
+        free(samples);
+        return snd;
+    }
+    if (mode == 15u && vorbis_crc32 != 0u) {
+        int16_t *samples = NULL;
+        uint32_t nframes = 0u;
+        if (twd_vorbis_decode_fsb5(pay, pay_sz, ch, freq, vorbis_crc32,
+                                   sample_cnt, &samples, &nframes) == 0 && samples && nframes > 0u) {
+            twd_audio_sound_t *snd = twd_audio_create_sound_pcm16(sys, samples, nframes, ch, freq, loop);
+            free(samples);
+            return snd;
+        }
+        free(samples);
+    }
+    return NULL;
+}
+
 twd_audio_bank_t *twd_audio_load_bank_memory(
     twd_audio_system_t *sys, const char *name, const void *data, size_t len) {
     if (!sys || !sys->initialized || !data || len < 4u) return NULL;
@@ -454,6 +741,20 @@ twd_audio_bank_t *twd_audio_load_bank_memory(
                     }
                 }
             }
+            if (!bk->native_bank) {
+                size_t fsb_off = 0u;
+                uint32_t fsb_nsub = 0u;
+                if (find_embedded_fsb5(b, len, &fsb_off, &fsb_nsub) == 0 && fsb_nsub > 0u && fsb_off < len) {
+                    size_t fsz = len - fsb_off;
+                    uint8_t *fcpy = (uint8_t *)malloc(fsz);
+                    if (fcpy) {
+                        memcpy(fcpy, b + fsb_off, fsz);
+                        bk->fsb_data = fcpy;
+                        bk->fsb_size = fsz;
+                        bk->native_event_count = fsb_nsub;
+                    }
+                }
+            }
             return bk;
         }
     }
@@ -476,6 +777,8 @@ int twd_audio_bank_unload(twd_audio_bank_t *bank) {
         (void)bank->sys->fn_bank_unload(bank->native_bank);
         bank->native_bank = NULL;
     }
+    free(bank->fsb_data);
+    bank->fsb_data = NULL;
     memset(bank, 0, sizeof(*bank));
     return 0;
 }
@@ -500,7 +803,27 @@ uint32_t twd_audio_bank_event_count(const twd_audio_bank_t *bank) {
 
 int twd_audio_play_bank_event(
     twd_audio_system_t *sys, twd_audio_bank_t *bank, uint32_t event_index, float volume) {
-    if (!sys || !sys->initialized || !bank || !bank->in_use || !bank->native_bank) return -1;
+    if (!sys || !sys->initialized || !bank || !bank->in_use) return -1;
+    if (!bank->native_bank) {
+        if (!bank->fsb_data || bank->fsb_size < 60u || event_index >= bank->native_event_count) return -1;
+        int is_music = (strstr(bank->name, "Music") != NULL) ? 1 : 0;
+        twd_audio_sound_t *snd = decode_fsb5_subsound_to_sound(sys, bank->fsb_data, bank->fsb_size, event_index, is_music);
+        if (!snd) return -1;
+        if (volume < 0.0f) volume = 0.0f;
+        twd_audio_channel_t *ch = twd_audio_play_sound(sys, snd, ensure_bus(sys, is_music ? "bus:/Music" : "bus:/SFX"), 0);
+        if (!ch) {
+            twd_audio_sound_release(snd);
+            return -1;
+        }
+        (void)twd_audio_channel_set_volume(ch, volume);
+        if (is_music) {
+            if (sys->sw_music_channel) (void)twd_audio_channel_stop(sys->sw_music_channel);
+            if (sys->sw_music_sound) twd_audio_sound_release(sys->sw_music_sound);
+            sys->sw_music_sound = snd;
+            sys->sw_music_channel = ch;
+        }
+        return 0;
+    }
     if (!sys->fn_bank_evlist || !sys->fn_evdesc_create || !sys->fn_evinst_start) return -1;
     if (bank->native_event_count == 0u || event_index >= bank->native_event_count) return -1;
 
@@ -561,6 +884,39 @@ int twd_audio_play_fsb_memory(
     sys->voice_play_count++;
 
     if (!sys->native_core || !sys->fn_core_create_sound || !sys->fn_core_play_sound) {
+sw_voice_fallback:
+        if (sys->sw_voice_channel) {
+            (void)twd_audio_channel_stop(sys->sw_voice_channel);
+            sys->sw_voice_channel = NULL;
+        }
+        if (sys->sw_voice_sound) {
+            twd_audio_sound_release(sys->sw_voice_sound);
+            sys->sw_voice_sound = NULL;
+        }
+        twd_audio_sound_t *snd = NULL;
+        if (memcmp(b, "RIFF", 4u) == 0) {
+            snd = decode_wav_to_sound(sys, b, len, 0);
+        } else if (memcmp(b, "FSB5", 4u) == 0) {
+            snd = decode_fsb5_subsound_to_sound(sys, b, len, 0u, 0);
+        } else if (memcmp(b, "OggS", 4u) == 0) {
+            int16_t *pcm = NULL;
+            uint32_t nf = 0u, ch = 0u, rate = 0u;
+            if (twd_vorbis_decode_ogg(b, len, &pcm, &nf, &ch, &rate) == 0 && pcm && nf > 0u) {
+                snd = twd_audio_create_sound_pcm16(sys, pcm, nf, ch, rate, 0);
+            }
+            free(pcm);
+        }
+        if (snd) {
+            if (volume < 0.0f) volume = 0.0f;
+            twd_audio_channel_t *ch = twd_audio_play_sound(sys, snd, ensure_bus(sys, "bus:/Dialogue"), 0);
+            if (ch) {
+                (void)twd_audio_channel_set_volume(ch, volume);
+                sys->sw_voice_sound = snd;
+                sys->sw_voice_channel = ch;
+            } else {
+                twd_audio_sound_release(snd);
+            }
+        }
         return 0; /* Valid container tracked cleanly by software voice state when native FMOD absent */
     }
     uint8_t exinfo[224];
@@ -572,7 +928,7 @@ int twd_audio_play_fsb_memory(
 
     void *snd = NULL;
     if (sys->fn_core_create_sound(sys->native_core, (const char *)data, 0x00000800u, exinfo, &snd) != 0 || !snd) {
-        return -1;
+        goto sw_voice_fallback;
     }
     void *play_target = snd;
     if (sys->fn_snd_num_sub && sys->fn_snd_get_sub) {
@@ -834,34 +1190,54 @@ twd_audio_sound_t *twd_audio_create_sound_pcm16(
         (channels != 1u && channels != 2u) || sample_rate == 0u) {
         return NULL;
     }
+    audio_lock(sys);
     for (uint32_t i = 0u; i < TWD_AUDIO_MAX_SOUNDS; ++i) {
         if (!sys->sounds[i].in_use) {
             twd_audio_sound_t *s = &sys->sounds[i];
             size_t total = (size_t)num_frames * (size_t)channels;
             int16_t *copy = (int16_t *)malloc(total * sizeof(int16_t));
-            if (!copy) return NULL;
+            if (!copy) {
+                audio_unlock(sys);
+                return NULL;
+            }
             memcpy(copy, samples, total * sizeof(int16_t));
             s->in_use = 1;
+            s->sys = sys;
             s->channels = channels;
             s->sample_rate = sample_rate;
             s->num_frames = num_frames;
             s->loop = loop ? 1 : 0;
             s->pcm = copy;
+            audio_unlock(sys);
             return s;
         }
     }
+    audio_unlock(sys);
     return NULL;
 }
 
 void twd_audio_sound_release(twd_audio_sound_t *sound) {
     if (!sound || !sound->in_use) return;
+    twd_audio_system_t *sys = sound->sys;
+    audio_lock(sys);
+    if (sys) {
+        for (uint32_t i = 0u; i < TWD_AUDIO_MAX_CHANNELS; ++i) {
+            if (sys->channels[i].in_use && sys->channels[i].sound == sound) {
+                sys->channels[i].playing = 0;
+                sys->channels[i].in_use = 0;
+                sys->channels[i].sound = NULL;
+            }
+        }
+    }
     free(sound->pcm);
     memset(sound, 0, sizeof(*sound));
+    audio_unlock(sys);
 }
 
 twd_audio_channel_t *twd_audio_play_sound(
     twd_audio_system_t *sys, twd_audio_sound_t *sound, twd_audio_bus_t *bus, int paused) {
     if (!sys || !sys->initialized || !sound || !sound->in_use) return NULL;
+    audio_lock(sys);
     uint32_t limit = sys->max_channels;
     if (limit > TWD_AUDIO_MAX_CHANNELS) limit = TWD_AUDIO_MAX_CHANNELS;
     for (uint32_t i = 0u; i < limit; ++i) {
@@ -871,21 +1247,28 @@ twd_audio_channel_t *twd_audio_play_sound(
             ch->in_use = 1;
             ch->playing = 1;
             ch->paused = paused ? 1 : 0;
+            ch->sys = sys;
             ch->sound = sound;
             ch->bus = bus ? bus : &sys->buses[0];
             ch->volume = 1.0f;
             ch->pan = 0.0f;
             ch->pitch = 1.0f;
+            audio_unlock(sys);
             return ch;
         }
     }
+    audio_unlock(sys);
     return NULL;
 }
 
 int twd_audio_channel_stop(twd_audio_channel_t *ch) {
     if (!ch || !ch->in_use) return -1;
+    twd_audio_system_t *sys = ch->sys;
+    audio_lock(sys);
     ch->playing = 0;
     ch->in_use = 0;
+    ch->sound = NULL;
+    audio_unlock(sys);
     return 0;
 }
 
@@ -930,13 +1313,18 @@ uint32_t twd_audio_mix_pcm_i16(
     twd_audio_system_t *sys, int16_t *out_stereo_i16, uint32_t num_frames) {
     if (!sys || !sys->initialized || !out_stereo_i16 || num_frames == 0u) return 0u;
     memset(out_stereo_i16, 0, (size_t)num_frames * 2u * sizeof(int16_t));
+    audio_lock(sys);
     if (sys->suspended) {
         sys->mixed_frames += (uint64_t)num_frames;
+        audio_unlock(sys);
         return num_frames;
     }
 
     int32_t *acc = (int32_t *)calloc((size_t)num_frames * 2u, sizeof(int32_t));
-    if (!acc) return 0u;
+    if (!acc) {
+        audio_unlock(sys);
+        return 0u;
+    }
 
     for (uint32_t ci = 0u; ci < TWD_AUDIO_MAX_CHANNELS; ++ci) {
         twd_audio_channel_t *ch = &sys->channels[ci];
@@ -990,5 +1378,222 @@ uint32_t twd_audio_mix_pcm_i16(
     }
     free(acc);
     sys->mixed_frames += (uint64_t)num_frames;
+    audio_unlock(sys);
     return num_frames;
+}
+
+#ifdef __ANDROID__
+typedef int32_t (*twd_aaudio_cb_t)(void *stream, void *user, void *audio_data, int32_t num_frames);
+typedef int32_t (*aa_create_builder_fn)(void **builder);
+typedef int32_t (*aa_delete_builder_fn)(void *builder);
+typedef void (*aa_builder_i32_fn)(void *builder, int32_t val);
+typedef void (*aa_builder_cb_fn)(void *builder, twd_aaudio_cb_t cb, void *user);
+typedef int32_t (*aa_open_stream_fn)(void *builder, void **stream);
+typedef int32_t (*aa_stream_i32_fn)(void *stream);
+
+static int32_t twd_aaudio_data_callback(
+    void *stream, void *user, void *audio_data, int32_t num_frames) {
+    (void)stream;
+    twd_audio_system_t *sys = (twd_audio_system_t *)user;
+    if (!audio_data || num_frames <= 0) return 0;
+    if (!sys || !sys->initialized || !sys->output_active || !twd_audio_has_focus()) {
+        memset(audio_data, 0, (size_t)num_frames * 2u * sizeof(int16_t));
+        return 0;
+    }
+    (void)twd_audio_mix_pcm_i16(sys, (int16_t *)audio_data, (uint32_t)num_frames);
+    return 0;
+}
+#endif
+
+#ifdef _WIN32
+typedef struct twd_waveformatex {
+    uint16_t wFormatTag;
+    uint16_t nChannels;
+    uint32_t nSamplesPerSec;
+    uint32_t nAvgBytesPerSec;
+    uint16_t nBlockAlign;
+    uint16_t wBitsPerSample;
+    uint16_t cbSize;
+} twd_waveformatex_t;
+
+typedef struct twd_wavehdr {
+    void *lpData;
+    uint32_t dwBufferLength;
+    uint32_t dwBytesRecorded;
+    uintptr_t dwUser;
+    uint32_t dwFlags;
+    uint32_t dwLoops;
+    void *lpNext;
+    uintptr_t reserved;
+} twd_wavehdr_t;
+
+typedef uint32_t (*wo_open_fn)(
+    void **phwo, uint32_t uDeviceID, const twd_waveformatex_t *pwfx,
+    uintptr_t dwCallback, uintptr_t dwInstance, uint32_t fdwOpen);
+#endif
+
+int twd_audio_output_start(twd_audio_system_t *sys) {
+    if (!sys || !sys->initialized || sys->native_studio) return -1;
+    if (sys->output_active) return 0;
+#ifdef __ANDROID__
+    if (!sys->aaudio_lib) sys->aaudio_lib = twd_dynlib_open("libaaudio.so");
+    if (!sys->aaudio_lib) return -1;
+    aa_create_builder_fn mk_bld = (aa_create_builder_fn)(uintptr_t)twd_dynlib_sym(sys->aaudio_lib, "AAudio_createStreamBuilder");
+    aa_delete_builder_fn rm_bld = (aa_delete_builder_fn)(uintptr_t)twd_dynlib_sym(sys->aaudio_lib, "AAudioStreamBuilder_delete");
+    aa_builder_i32_fn set_dir = (aa_builder_i32_fn)(uintptr_t)twd_dynlib_sym(sys->aaudio_lib, "AAudioStreamBuilder_setDirection");
+    aa_builder_i32_fn set_rate = (aa_builder_i32_fn)(uintptr_t)twd_dynlib_sym(sys->aaudio_lib, "AAudioStreamBuilder_setSampleRate");
+    aa_builder_i32_fn set_ch = (aa_builder_i32_fn)(uintptr_t)twd_dynlib_sym(sys->aaudio_lib, "AAudioStreamBuilder_setChannelCount");
+    aa_builder_i32_fn set_fmt = (aa_builder_i32_fn)(uintptr_t)twd_dynlib_sym(sys->aaudio_lib, "AAudioStreamBuilder_setFormat");
+    aa_builder_i32_fn set_sh = (aa_builder_i32_fn)(uintptr_t)twd_dynlib_sym(sys->aaudio_lib, "AAudioStreamBuilder_setSharingMode");
+    aa_builder_i32_fn set_perf = (aa_builder_i32_fn)(uintptr_t)twd_dynlib_sym(sys->aaudio_lib, "AAudioStreamBuilder_setPerformanceMode");
+    aa_builder_cb_fn set_cb = (aa_builder_cb_fn)(uintptr_t)twd_dynlib_sym(sys->aaudio_lib, "AAudioStreamBuilder_setDataCallback");
+    aa_open_stream_fn open_st = (aa_open_stream_fn)(uintptr_t)twd_dynlib_sym(sys->aaudio_lib, "AAudioStreamBuilder_openStream");
+    aa_stream_i32_fn get_rate = (aa_stream_i32_fn)(uintptr_t)twd_dynlib_sym(sys->aaudio_lib, "AAudioStream_getSampleRate");
+    sys->fn_aa_start = (aa_stream_i32_fn)(uintptr_t)twd_dynlib_sym(sys->aaudio_lib, "AAudioStream_requestStart");
+    sys->fn_aa_pause = (aa_stream_i32_fn)(uintptr_t)twd_dynlib_sym(sys->aaudio_lib, "AAudioStream_requestPause");
+    sys->fn_aa_stop = (aa_stream_i32_fn)(uintptr_t)twd_dynlib_sym(sys->aaudio_lib, "AAudioStream_requestStop");
+    sys->fn_aa_close = (aa_stream_i32_fn)(uintptr_t)twd_dynlib_sym(sys->aaudio_lib, "AAudioStream_close");
+    if (!mk_bld || !rm_bld || !set_dir || !set_rate || !set_ch || !set_fmt ||
+        !set_cb || !open_st || !sys->fn_aa_start || !sys->fn_aa_stop || !sys->fn_aa_close) {
+        return -1;
+    }
+    void *builder = NULL;
+    if (mk_bld(&builder) != 0 || !builder) return -1;
+    set_dir(builder, 0); /* AAUDIO_DIRECTION_OUTPUT */
+    set_rate(builder, (int32_t)sys->sample_rate);
+    set_ch(builder, 2);
+    set_fmt(builder, 1); /* AAUDIO_FORMAT_PCM_I16 */
+    if (set_sh) set_sh(builder, 1); /* AAUDIO_SHARING_MODE_SHARED */
+    if (set_perf) set_perf(builder, 12); /* AAUDIO_PERFORMANCE_MODE_LOW_LATENCY */
+    set_cb(builder, twd_aaudio_data_callback, sys);
+    void *stream = NULL;
+    int32_t orc = open_st(builder, &stream);
+    rm_bld(builder);
+    if (orc != 0 || !stream) {
+        twd_log("TWD-Final", "AAudio openStream failed: %d", orc);
+        return -1;
+    }
+    if (get_rate) {
+        int32_t hw_rate = get_rate(stream);
+        if (hw_rate >= 8000 && hw_rate <= 192000) sys->sample_rate = (uint32_t)hw_rate;
+    }
+    sys->aaudio_stream = stream;
+    sys->output_active = 1;
+    sys->output_paused = 0;
+    int32_t src = sys->fn_aa_start(stream);
+    twd_log("TWD-Final", "AAudio started: rate=%u rc=%d", sys->sample_rate, src);
+    return (src == 0) ? 0 : -1;
+#elif defined(_WIN32)
+    if (!sys->winmm_lib) sys->winmm_lib = twd_dynlib_open("winmm.dll");
+    if (!sys->winmm_lib) return -1;
+    wo_open_fn wo_open = (wo_open_fn)(uintptr_t)twd_dynlib_sym(sys->winmm_lib, "waveOutOpen");
+    sys->fn_wo_close = (uint32_t (*)(void *))(uintptr_t)twd_dynlib_sym(sys->winmm_lib, "waveOutClose");
+    sys->fn_wo_reset = (uint32_t (*)(void *))(uintptr_t)twd_dynlib_sym(sys->winmm_lib, "waveOutReset");
+    sys->fn_wo_prep = (uint32_t (*)(void *, void *, uint32_t))(uintptr_t)twd_dynlib_sym(sys->winmm_lib, "waveOutPrepareHeader");
+    sys->fn_wo_unprep = (uint32_t (*)(void *, void *, uint32_t))(uintptr_t)twd_dynlib_sym(sys->winmm_lib, "waveOutUnprepareHeader");
+    sys->fn_wo_write = (uint32_t (*)(void *, void *, uint32_t))(uintptr_t)twd_dynlib_sym(sys->winmm_lib, "waveOutWrite");
+    if (!wo_open || !sys->fn_wo_close || !sys->fn_wo_reset || !sys->fn_wo_prep ||
+        !sys->fn_wo_unprep || !sys->fn_wo_write) {
+        return -1;
+    }
+    twd_waveformatex_t wfx;
+    memset(&wfx, 0, sizeof(wfx));
+    wfx.wFormatTag = 1u;
+    wfx.nChannels = 2u;
+    wfx.nSamplesPerSec = sys->sample_rate;
+    wfx.wBitsPerSample = 16u;
+    wfx.nBlockAlign = 4u;
+    wfx.nAvgBytesPerSec = sys->sample_rate * 4u;
+    void *hwo = NULL;
+    if (wo_open(&hwo, (uint32_t)-1, &wfx, 0u, 0u, 0u) != 0u || !hwo) {
+        return -1;
+    }
+    for (int i = 0; i < 4; ++i) {
+        sys->wo_pcm[i] = (int16_t *)calloc(1024u * 2u, sizeof(int16_t));
+        memset(sys->wo_hdr[i], 0, sizeof(sys->wo_hdr[i]));
+        sys->wo_hdr_ready[i] = sys->wo_pcm[i] ? 1 : 0;
+    }
+    sys->h_wave_out = hwo;
+    sys->output_active = 1;
+    (void)twd_audio_output_pump(sys);
+    return 0;
+#else
+    return -1;
+#endif
+}
+
+void twd_audio_output_stop(twd_audio_system_t *sys) {
+    if (!sys || !sys->output_active) return;
+    sys->output_active = 0;
+#ifdef __ANDROID__
+    if (sys->aaudio_stream) {
+        if (sys->fn_aa_stop) (void)sys->fn_aa_stop(sys->aaudio_stream);
+        if (sys->fn_aa_close) (void)sys->fn_aa_close(sys->aaudio_stream);
+        sys->aaudio_stream = NULL;
+    }
+    if (sys->aaudio_lib) {
+        twd_dynlib_close(sys->aaudio_lib);
+        sys->aaudio_lib = NULL;
+    }
+#elif defined(_WIN32)
+    if (sys->h_wave_out) {
+        if (sys->fn_wo_reset) (void)sys->fn_wo_reset(sys->h_wave_out);
+        for (int i = 0; i < 4; ++i) {
+            twd_wavehdr_t *wh = (twd_wavehdr_t *)(void *)sys->wo_hdr[i];
+            if ((wh->dwFlags & 2u) && sys->fn_wo_unprep) {
+                (void)sys->fn_wo_unprep(sys->h_wave_out, wh, sizeof(*wh));
+            }
+            free(sys->wo_pcm[i]);
+            sys->wo_pcm[i] = NULL;
+            sys->wo_hdr_ready[i] = 0;
+        }
+        if (sys->fn_wo_close) (void)sys->fn_wo_close(sys->h_wave_out);
+        sys->h_wave_out = NULL;
+    }
+    if (sys->winmm_lib) {
+        twd_dynlib_close(sys->winmm_lib);
+        sys->winmm_lib = NULL;
+    }
+#endif
+}
+
+int twd_audio_output_pump(twd_audio_system_t *sys) {
+    if (!sys || !sys->output_active) return -1;
+#ifdef __ANDROID__
+    int want_pause = (!twd_audio_has_focus() || sys->suspended) ? 1 : 0;
+    if (sys->aaudio_stream && want_pause != sys->output_paused) {
+        if (want_pause && sys->fn_aa_pause) (void)sys->fn_aa_pause(sys->aaudio_stream);
+        else if (!want_pause && sys->fn_aa_start) (void)sys->fn_aa_start(sys->aaudio_stream);
+        sys->output_paused = want_pause;
+    }
+    return 0;
+#elif defined(_WIN32)
+    if (!sys->h_wave_out || !sys->fn_wo_prep || !sys->fn_wo_unprep || !sys->fn_wo_write) return -1;
+    int submitted = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (!sys->wo_pcm[i]) continue;
+        twd_wavehdr_t *wh = (twd_wavehdr_t *)(void *)sys->wo_hdr[i];
+        if (!sys->wo_hdr_ready[i] && !(wh->dwFlags & 1u)) continue; /* Wait for WHDR_DONE */
+        if ((wh->dwFlags & 2u) != 0u) {
+            (void)sys->fn_wo_unprep(sys->h_wave_out, wh, sizeof(*wh));
+        }
+        memset(wh, 0, sizeof(*wh));
+        (void)twd_audio_mix_pcm_i16(sys, sys->wo_pcm[i], 1024u);
+        wh->lpData = sys->wo_pcm[i];
+        wh->dwBufferLength = 1024u * 2u * (uint32_t)sizeof(int16_t);
+        if (sys->fn_wo_prep(sys->h_wave_out, wh, sizeof(*wh)) == 0u) {
+            if (sys->fn_wo_write(sys->h_wave_out, wh, sizeof(*wh)) == 0u) {
+                sys->wo_hdr_ready[i] = 0;
+                submitted++;
+            }
+        }
+    }
+    return submitted;
+#else
+    return 0;
+#endif
+}
+
+int twd_audio_output_is_active(const twd_audio_system_t *sys) {
+    return (sys && sys->output_active) ? 1 : 0;
 }

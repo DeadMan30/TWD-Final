@@ -8,6 +8,7 @@ add_library(twdrt STATIC
     win32_compat.c
     ttarch2.c
     audio_shim.c
+    vorbis.c
     lua_vm.c
     d3dtx.c
     font.c

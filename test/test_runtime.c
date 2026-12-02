@@ -1017,6 +1017,39 @@ int main(void) {
         TWD_CHECK(twd_audio_play_fsb_memory(asys, "line.wav", k_test_wav, sizeof(k_test_wav), 0.75f) == 0);
         TWD_CHECK(twd_audio_voice_play_count(asys) == 1u);
     }
+    {
+        /* Embedded RIFF('FEV ') -> 'SND ' -> 'FSB5' PCM16 (mode=2, 48kHz mono, 4 samples) */
+        static const uint8_t k_test_bank_pcm16[96] = {
+            'R','I','F','F', 88,0,0,0, 'F','E','V',' ',
+            'S','N','D',' ', 76,0,0,0,
+            'F','S','B','5', 1,0,0,0, 1,0,0,0, 8,0,0,0, 0,0,0,0, 8,0,0,0,
+            2,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
+            0,0,0,0, 0,0,0,0,
+            /* Sample hdr (8 bytes): has_extra=0, fidx=9 (48kHz -> 9<<1 = 0x12), ch=1, off=0, cnt=4 (4<<34) */
+            0x12,0,0,0, 0x10,0,0,0,
+            /* 4 mono int16 samples: 4000, -4000, 8000, -8000 */
+            0xa0,0x0f, 0x60,0xf0, 0x40,0x1f, 0xc0,0xe0
+        };
+        twd_audio_bank_t *pbank = twd_audio_load_bank_memory(
+            asys, "Pcm16.bank", k_test_bank_pcm16, sizeof(k_test_bank_pcm16));
+        TWD_CHECK(pbank != NULL && twd_audio_bank_event_count(pbank) == 1u);
+        TWD_CHECK(twd_audio_play_bank_event(asys, pbank, 0u, 0.5f) == 0);
+        int16_t bank_mix[8] = {0};
+        TWD_CHECK(twd_audio_mix_pcm_i16(asys, bank_mix, 4u) == 4u);
+        TWD_CHECK(bank_mix[0] == 2000 && bank_mix[1] == 2000 && bank_mix[4] == 4000 && bank_mix[5] == 4000);
+        TWD_CHECK(twd_audio_bank_unload(pbank) == 0);
+
+        TWD_CHECK(twd_audio_play_fsb_memory(asys, "pcm16.fsb",
+                  k_test_bank_pcm16 + 20u, sizeof(k_test_bank_pcm16) - 20u, 0.25f) == 0);
+        if ((twd_audio_backend_caps() & TWD_AUDIO_CAP_FMOD_CORE) == 0) {
+            int16_t fsb_mix[8] = {0};
+            TWD_CHECK(twd_audio_mix_pcm_i16(asys, fsb_mix, 4u) == 4u);
+            TWD_CHECK(fsb_mix[0] == 1000 && fsb_mix[1] == 1000);
+        }
+        TWD_CHECK(twd_audio_output_is_active(NULL) == 0);
+        TWD_CHECK(twd_audio_output_pump(NULL) == -1);
+        twd_audio_output_stop(NULL);
+    }
     TWD_CHECK(twd_audio_bank_unload(abank) == 0 && twd_audio_bank_count(asys) == 0u);
     twd_audio_sound_release(asnd);
     twd_audio_system_release(asys);

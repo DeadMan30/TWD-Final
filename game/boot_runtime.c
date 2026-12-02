@@ -558,9 +558,17 @@ static int boot_on_init(void *user) {
         (void)twd_audio_load_bank_vfs(st->audio, "Master Bank.strings.bank");
         twd_audio_bank_t *mm = twd_audio_load_bank_vfs(st->audio, "CommonMenuMusic.bank");
         if (!mm) mm = twd_audio_load_bank_vfs(st->audio, "Master.bank");
-        if (mm && twd_audio_play_bank_event(st->audio, mm, 0u, 0.35f) == 0) {
+        int mrc = mm ? twd_audio_play_bank_event(st->audio, mm, 0u, 0.35f) : -1;
+        if (mrc == 0) {
             (void)twd_kv_set("audio", "menu_music_started", "1");
         }
+#ifdef __ANDROID__
+        twd_log("TWD-Final", "Audio init music: bank=%s ev=%u play=%d out_active=%d",
+                mm ? "loaded" : "none",
+                mm ? twd_audio_bank_event_count(mm) : 0u,
+                mrc,
+                twd_audio_output_is_active(st->audio));
+#endif
     }
     twd_kv_set("Engine", "BootPhase", "LoopActive");
     return 0;
@@ -943,8 +951,12 @@ static void boot_on_tick(void *user, uint64_t dt_ns) {
         uint32_t dt_ms = (uint32_t)(dt_ns / 1000000ULL);
         if (dt_ms == 0u) dt_ms = 1u;
         (void)twd_audio_system_update(st->audio, dt_ms);
-        int16_t mix_quantum[512 * 2];
-        (void)twd_audio_mix_pcm_i16(st->audio, mix_quantum, 512u);
+        if (twd_audio_output_is_active(st->audio)) {
+            (void)twd_audio_output_pump(st->audio);
+        } else {
+            int16_t mix_quantum[512 * 2];
+            (void)twd_audio_mix_pcm_i16(st->audio, mix_quantum, 512u);
+        }
     }
 
     if (st->video) {
@@ -1422,9 +1434,13 @@ static void boot_advance_dialogue(twd_boot_loop_state_t *st, int step_forward) {
                 memcpy(wav + wl, ".wav", 5u);
                 if (twd_ttarch2_exists_mounted(wav)) {
                     (void)twd_kv_set("audio", "last_voice", wav);
-                    if (st->audio && twd_audio_play_fsb_vfs(st->audio, wav, 0.85f) == 0) {
+                    int vrc = st->audio ? twd_audio_play_fsb_vfs(st->audio, wav, 0.85f) : -1;
+                    if (vrc == 0) {
                         (void)twd_kv_set("audio", "voice_started", "1");
                     }
+#ifdef __ANDROID__
+                    twd_log("TWD-Final", "Voice '%s' rc=%d", wav, vrc);
+#endif
                 }
             }
         }
@@ -2081,12 +2097,13 @@ int twd_game_boot_run(const twd_boot_config_t *cfg, twd_boot_stats_t *out_stats)
 
     /* 4. Media / FMOD Audio PAL & focus state */
     (void)twd_media_startup(0x20070u, 0u);
+    twd_audio_set_focus(1);
+    twd_android_on_focus(1);
     st.audio = twd_audio_system_create();
     if (st.audio) {
         (void)twd_audio_system_initialize(st.audio, 64u, 48000u, 0u);
+        (void)twd_audio_output_start(st.audio);
     }
-    twd_audio_set_focus(1);
-    twd_android_on_focus(1);
     st.video = twd_video_create(st.gfx);
 
     /* 5. Main GameEngine frame loop */

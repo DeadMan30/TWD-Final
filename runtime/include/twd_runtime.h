@@ -1273,6 +1273,10 @@ int twd_audio_channel_set_pitch(twd_audio_channel_t *ch, float pitch);
 int twd_audio_channel_is_playing(const twd_audio_channel_t *ch);
 uint32_t twd_audio_mix_pcm_i16(
     twd_audio_system_t *sys, int16_t *out_stereo_i16, uint32_t num_frames);
+int twd_audio_output_start(twd_audio_system_t *sys);
+void twd_audio_output_stop(twd_audio_system_t *sys);
+int twd_audio_output_pump(twd_audio_system_t *sys);
+int twd_audio_output_is_active(const twd_audio_system_t *sys);
 
 /* Video Playback PAL (TTMediaEngine64 / TTIMFMediaEngine replacement) */
 typedef struct twd_video_player twd_video_player_t;
