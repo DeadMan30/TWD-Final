@@ -12,6 +12,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define TWD_GLYPH_ATLAS_DIM 1024
+#define TWD_GLYPH_CACHE_MAX 512u
+
 typedef struct gfx_hw_batch {
     uint32_t start_vert;
     uint32_t vert_count;
@@ -19,6 +22,16 @@ typedef struct gfx_hw_batch {
     uint8_t use_z;
     uint8_t _pad[3];
 } gfx_hw_batch_t;
+
+typedef struct gfx_glyph_slot {
+    uint64_t hash;
+    int32_t ax;
+    int32_t ay;
+    int32_t w;
+    int32_t h;
+    uint8_t used;
+    uint8_t _pad[7];
+} gfx_glyph_slot_t;
 
 struct twd_gfx_device {
     int32_t refs;
@@ -128,6 +141,12 @@ struct twd_gfx_device {
     uint32_t overlay_tex_w;
     uint32_t overlay_tex_h;
     int backbuffer_dirty;
+    twd_gfx_texture_t *glyph_atlas_tex;
+    gfx_glyph_slot_t *glyph_slots;
+    uint32_t glyph_slot_count;
+    int32_t glyph_pen_x;
+    int32_t glyph_pen_y;
+    int32_t glyph_row_h;
     twd_gfx_vertex2d_t *gpu_tri_verts;
     size_t gpu_tri_vert_count;
     size_t gpu_tri_vert_cap;
@@ -663,6 +682,13 @@ int twd_gfx_attach_gl_procs(
         dev->gl_delete_textures(1, &dev->overlay_gl_tex);
         dev->overlay_gl_tex = 0u;
     }
+    if (dev->glyph_atlas_tex) {
+        twd_gfx_texture_destroy(dev->glyph_atlas_tex);
+        dev->glyph_atlas_tex = NULL;
+    }
+    free(dev->glyph_slots);
+    dev->glyph_slots = NULL;
+    dev->glyph_slot_count = 0u;
     dev->tri_pipeline_failed = 0;
 
     dev->gl_viewport = procs->glViewport;
@@ -790,6 +816,13 @@ void twd_gfx_device_destroy(twd_gfx_device_t *dev) {
         dev->gl_delete_textures(1, &dev->overlay_gl_tex);
         dev->overlay_gl_tex = 0u;
     }
+    if (dev->glyph_atlas_tex) {
+        twd_gfx_texture_destroy(dev->glyph_atlas_tex);
+        dev->glyph_atlas_tex = NULL;
+    }
+    free(dev->glyph_slots);
+    dev->glyph_slots = NULL;
+    dev->glyph_slot_count = 0u;
     if (dev->gl_active_program && dev->gl_delete_program) {
         dev->gl_delete_program(dev->gl_active_program);
         dev->gl_active_program = 0u;
@@ -1736,6 +1769,128 @@ int twd_gfx_draw_alpha8(
         }
     }
     dev->backbuffer_dirty = 1;
+    dev->draw_calls++;
+    return 0;
+}
+
+static uint64_t gfx_hash_alpha8(const uint8_t *alpha, int32_t w, int32_t h) {
+    uint64_t hval = 14695981039346656037ULL;
+    size_t len = (size_t)w * (size_t)h;
+    for (size_t i = 0u; i < len; ++i) {
+        hval ^= (uint64_t)alpha[i];
+        hval *= 1099511628211ULL;
+    }
+    return hval;
+}
+
+int twd_gfx_draw_alpha8_hw(
+    twd_gfx_device_t *dev,
+    const uint8_t *alpha,
+    int32_t w, int32_t h,
+    int32_t dx, int32_t dy,
+    const uint8_t rgba[4]) {
+    if (!dev || !alpha || !rgba || w <= 0 || h <= 0) return -1;
+    if (!gfx_can_hw_triangles(dev) || w > 256 || h > 256) {
+        return twd_gfx_draw_alpha8(dev, alpha, w, h, dx, dy, rgba);
+    }
+
+    if (!dev->glyph_atlas_tex) {
+        dev->glyph_atlas_tex = twd_gfx_texture_create(
+            dev, (uint32_t)TWD_GLYPH_ATLAS_DIM, (uint32_t)TWD_GLYPH_ATLAS_DIM, 28u);
+        if (!dev->glyph_atlas_tex) {
+            return twd_gfx_draw_alpha8(dev, alpha, w, h, dx, dy, rgba);
+        }
+        dev->glyph_pen_x = 1;
+        dev->glyph_pen_y = 1;
+        dev->glyph_row_h = 0;
+    }
+    if (!dev->glyph_slots) {
+        dev->glyph_slots = (gfx_glyph_slot_t *)calloc(TWD_GLYPH_CACHE_MAX, sizeof(gfx_glyph_slot_t));
+        if (!dev->glyph_slots) {
+            return twd_gfx_draw_alpha8(dev, alpha, w, h, dx, dy, rgba);
+        }
+        dev->glyph_slot_count = 0u;
+    }
+
+    uint64_t hval = gfx_hash_alpha8(alpha, w, h);
+    const gfx_glyph_slot_t *found = NULL;
+    for (uint32_t i = 0u; i < dev->glyph_slot_count; ++i) {
+        const gfx_glyph_slot_t *s = &dev->glyph_slots[i];
+        if (s->used && s->hash == hval && s->w == w && s->h == h) {
+            found = s;
+            break;
+        }
+    }
+
+    if (!found) {
+        if (dev->glyph_pen_x + w + 1 > TWD_GLYPH_ATLAS_DIM) {
+            dev->glyph_pen_y += dev->glyph_row_h + 1;
+            dev->glyph_pen_x = 1;
+            dev->glyph_row_h = 0;
+        }
+        if (dev->glyph_slot_count >= TWD_GLYPH_CACHE_MAX ||
+            dev->glyph_pen_y + h + 1 > TWD_GLYPH_ATLAS_DIM) {
+            dev->glyph_slot_count = 0u;
+            dev->glyph_pen_x = 1;
+            dev->glyph_pen_y = 1;
+            dev->glyph_row_h = 0;
+        }
+
+        size_t px_cnt = (size_t)w * (size_t)h;
+        uint8_t *tmp = (uint8_t *)malloc(px_cnt * 4u);
+        if (!tmp) {
+            return twd_gfx_draw_alpha8(dev, alpha, w, h, dx, dy, rgba);
+        }
+        for (size_t i = 0u; i < px_cnt; ++i) {
+            tmp[i * 4u + 0u] = 255u;
+            tmp[i * 4u + 1u] = 255u;
+            tmp[i * 4u + 2u] = 255u;
+            tmp[i * 4u + 3u] = alpha[i];
+        }
+
+        int32_t ax = dev->glyph_pen_x;
+        int32_t ay = dev->glyph_pen_y;
+        uint8_t *dst_px = (uint8_t *)dev->glyph_atlas_tex->pixels;
+        if (dst_px) {
+            for (int32_t row = 0; row < h; ++row) {
+                memcpy(dst_px + ((size_t)(ay + row) * (size_t)TWD_GLYPH_ATLAS_DIM + (size_t)ax) * 4u,
+                       tmp + (size_t)row * (size_t)w * 4u,
+                       (size_t)w * 4u);
+            }
+        }
+        uint32_t glh = ensure_tex_gl_handle(dev, dev->glyph_atlas_tex);
+        if (glh != 0u) {
+            if (dev->gl_bind_texture && dev->gl_tex_sub_image_2d) {
+                dev->gl_bind_texture(0x0DE1u, glh);
+                dev->gl_tex_sub_image_2d(0x0DE1u, 0, ax, ay, w, h, 0x1908u, 0x1401u, tmp);
+            } else {
+                sync_gl_texture(dev->glyph_atlas_tex);
+            }
+        }
+        free(tmp);
+
+        gfx_glyph_slot_t *ns = &dev->glyph_slots[dev->glyph_slot_count++];
+        ns->hash = hval;
+        ns->ax = ax;
+        ns->ay = ay;
+        ns->w = w;
+        ns->h = h;
+        ns->used = 1u;
+        dev->glyph_pen_x += w + 1;
+        if (h > dev->glyph_row_h) dev->glyph_row_h = h;
+        found = ns;
+    }
+
+    float inv_dim = 1.0f / (float)TWD_GLYPH_ATLAS_DIM;
+    twd_gfx_vertex2d_t q[6];
+    gfx_fill_quad_verts(
+        q,
+        (float)dx, (float)dy, (float)(dx + w), (float)(dy + h),
+        (float)found->ax * inv_dim, (float)found->ay * inv_dim,
+        (float)(found->ax + w) * inv_dim, (float)(found->ay + h) * inv_dim,
+        rgba);
+    if (gfx_queue_hw_triangle(dev, dev->glyph_atlas_tex, &q[0], 0) != 0) return -1;
+    if (gfx_queue_hw_triangle(dev, dev->glyph_atlas_tex, &q[3], 0) != 0) return -1;
     dev->draw_calls++;
     return 0;
 }

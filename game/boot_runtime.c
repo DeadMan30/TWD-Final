@@ -12,8 +12,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define TWD_BOOT_MAX_SCENE_ITEMS 48u
+#define TWD_BOOT_MAX_SCENE_ITEMS 128u
 #define TWD_BOOT_MAX_MENU_BTNS   8u
+#define TWD_BOOT_MAX_HUD_BTNS    8u
 
 typedef struct twd_boot_menu_btn {
     char label[64];
@@ -67,7 +68,7 @@ typedef struct twd_boot_loop_state {
     twd_d3dmesh_t boot_mesh;
     twd_d3dmesh_gpu_t boot_mesh_gpu;
     int has_boot_mesh;
-    twd_boot_scene_item_t scene_items[TWD_BOOT_MAX_SCENE_ITEMS];
+    twd_boot_scene_item_t *scene_items;
     uint32_t scene_item_count;
 #define TWD_MENU_PAGE_MAIN     0
 #define TWD_MENU_PAGE_EPISODES 1
@@ -86,6 +87,16 @@ typedef struct twd_boot_loop_state {
     float cam_pan_z;
     float cam_yaw;
     float cam_pitch;
+    int touch_active;
+    int touch_moved_far;
+    int32_t touch_down_x;
+    int32_t touch_down_y;
+    int32_t touch_last_x;
+    int32_t touch_last_y;
+    int hud_hold_dir;
+    twd_audio_bank_t *music_bank;
+    twd_thread_t music_thread;
+    int music_thread_started;
     char selected_agent[64];
     char menu_status[96];
     void *d3d_dev;
@@ -545,6 +556,22 @@ static int boot_load_prefs_prop(const char *rel_path,
     return (sz > 0u) ? 1 : 0;
 }
 
+static int boot_music_worker(void *arg) {
+    twd_boot_loop_state_t *st = (twd_boot_loop_state_t *)arg;
+    if (!st || !st->audio || !st->music_bank) return -1;
+    int mrc = twd_audio_play_bank_event(st->audio, st->music_bank, 0u, 0.35f);
+    if (mrc == 0) {
+        (void)twd_kv_set("audio", "menu_music_started", "1");
+    }
+#ifdef __ANDROID__
+    twd_log("TWD-Final", "Audio init music (async): bank=loaded ev=%u play=%d out_active=%d",
+            twd_audio_bank_event_count(st->music_bank),
+            mrc,
+            twd_audio_output_is_active(st->audio));
+#endif
+    return mrc;
+}
+
 static int boot_on_init(void *user) {
     twd_boot_loop_state_t *st = (twd_boot_loop_state_t *)user;
     if (!st || !st->gfx) return -1;
@@ -558,17 +585,24 @@ static int boot_on_init(void *user) {
         (void)twd_audio_load_bank_vfs(st->audio, "Master Bank.strings.bank");
         twd_audio_bank_t *mm = twd_audio_load_bank_vfs(st->audio, "CommonMenuMusic.bank");
         if (!mm) mm = twd_audio_load_bank_vfs(st->audio, "Master.bank");
-        int mrc = mm ? twd_audio_play_bank_event(st->audio, mm, 0u, 0.35f) : -1;
-        if (mrc == 0) {
-            (void)twd_kv_set("audio", "menu_music_started", "1");
-        }
+        st->music_bank = mm;
+        if (mm) {
+            if (twd_thread_create(&st->music_thread, boot_music_worker, st) == 0) {
+                st->music_thread_started = 1;
 #ifdef __ANDROID__
-        twd_log("TWD-Final", "Audio init music: bank=%s ev=%u play=%d out_active=%d",
-                mm ? "loaded" : "none",
-                mm ? twd_audio_bank_event_count(mm) : 0u,
-                mrc,
-                twd_audio_output_is_active(st->audio));
+                twd_log("TWD-Final", "Audio init music: async decode started ev=%u out_active=%d",
+                        twd_audio_bank_event_count(mm),
+                        twd_audio_output_is_active(st->audio));
 #endif
+            } else {
+                (void)boot_music_worker(st);
+            }
+        } else {
+#ifdef __ANDROID__
+            twd_log("TWD-Final", "Audio init music: bank=none out_active=%d",
+                    twd_audio_output_is_active(st->audio));
+#endif
+        }
     }
     twd_kv_set("Engine", "BootPhase", "LoopActive");
     return 0;
@@ -577,6 +611,17 @@ static int boot_on_init(void *user) {
 static void boot_switch_to_scene(twd_boot_loop_state_t *st, const char *scene_name);
 static void boot_layout_menu_buttons(twd_boot_loop_state_t *st);
 static void boot_populate_menu_buttons(twd_boot_loop_state_t *st, const char *scene_name);
+static void boot_copy_trunc(char *dst, size_t cap, const char *src);
+static void boot_advance_dialogue(twd_boot_loop_state_t *st, int step_forward);
+
+static float boot_ui_scale(uint32_t dw, uint32_t dh) {
+    (void)dw;
+    if (dh <= 720u) return 1.0f;
+    float s = (float)dh / 640.0f;
+    if (dw < dh && s > 1.35f) s = 1.35f;
+    if (s > 2.2f) s = 2.2f;
+    return s;
+}
 
 static int boot_is_gameplay_3d(const twd_boot_loop_state_t *st, const char *scene_name) {
     if (!st || !scene_name || scene_name[0] == '\0') return 0;
@@ -616,10 +661,27 @@ static void boot_get_scene_camera(const twd_boot_loop_state_t *st, float out_pos
                         cx = psc->agents[ai].pos[0];
                         cy = psc->agents[ai].pos[1];
                         cz = psc->agents[ai].pos[2];
+                        found = 1;
                         break;
                     }
                 }
             }
+        }
+    }
+    if (!found && st && st->scene_item_count > 0u) {
+        double sx = 0.0, sy = 0.0, sz = 0.0;
+        uint32_t cnt = 0u;
+        for (uint32_t ii = 0u; ii < st->scene_item_count; ++ii) {
+            if (!st->scene_items[ii].active || st->scene_items[ii].is_bg) continue;
+            sx += st->scene_items[ii].world_pos[0];
+            sy += st->scene_items[ii].world_pos[1];
+            sz += st->scene_items[ii].world_pos[2];
+            cnt++;
+        }
+        if (cnt > 0u) {
+            cx = (float)(sx / (double)cnt);
+            cy = (float)(sy / (double)cnt) + 1.6f;
+            cz = (float)(sz / (double)cnt) + 8.0f;
         }
     }
     out_pos[0] = cx + (st ? st->cam_pan_x : 0.0f);
@@ -717,8 +779,110 @@ static void boot_activate_menu_button(twd_boot_loop_state_t *st, uint32_t idx) {
     }
 }
 
-static void boot_copy_trunc(char *dst, size_t cap, const char *src);
-static void boot_advance_dialogue(twd_boot_loop_state_t *st, int step_forward);
+static uint32_t boot_get_hud_buttons(const twd_boot_loop_state_t *st,
+                                     twd_boot_menu_btn_t *out, uint32_t max_out) {
+    if (!st || !out || max_out < 7u || !st->stats ||
+        !boot_is_gameplay_3d(st, st->stats->active_scene)) {
+        return 0u;
+    }
+    uint32_t dw = st->cfg.width ? st->cfg.width : 1280u;
+    uint32_t dh = st->cfg.height ? st->cfg.height : 720u;
+    float s = boot_ui_scale(dw, dh);
+    int32_t pad = (int32_t)(16.0f * s + 0.5f);
+    int32_t gap = (int32_t)(10.0f * s + 0.5f);
+    int32_t top_h = (int32_t)(38.0f * s + 0.5f);
+    int32_t menu_w = (int32_t)(104.0f * s + 0.5f);
+    int32_t next_w = (int32_t)(130.0f * s + 0.5f);
+    int32_t rst_w = (int32_t)(124.0f * s + 0.5f);
+
+    uint32_t n = 0u;
+    boot_copy_trunc(out[n].label, sizeof(out[n].label), "Menu");
+    boot_copy_trunc(out[n].action, sizeof(out[n].action), "hud_menu");
+    out[n].w = menu_w;
+    out[n].h = top_h;
+    out[n].x = (int32_t)dw - pad - menu_w;
+    out[n].y = pad;
+    n++;
+
+    boot_copy_trunc(out[n].label, sizeof(out[n].label), "Next Line");
+    boot_copy_trunc(out[n].action, sizeof(out[n].action), "hud_next");
+    out[n].w = next_w;
+    out[n].h = top_h;
+    out[n].x = out[0].x - gap - next_w;
+    out[n].y = pad;
+    n++;
+
+    boot_copy_trunc(out[n].label, sizeof(out[n].label), "Reset Cam");
+    boot_copy_trunc(out[n].action, sizeof(out[n].action), "hud_reset");
+    out[n].w = rst_w;
+    out[n].h = top_h;
+    out[n].x = out[1].x - gap - rst_w;
+    out[n].y = pad;
+    n++;
+
+    int32_t sub_res = (st->opt_subtitles && (st->dlg_line[0] != '\0' || st->dlg_choices_open))
+        ? (int32_t)((st->dlg_choices_open ? 120.0f : 74.0f) * s + 0.5f) + pad
+        : pad;
+    int32_t pw = (int32_t)(52.0f * s + 0.5f);
+    int32_t ph = (int32_t)(44.0f * s + 0.5f);
+    int32_t pgap = (int32_t)(8.0f * s + 0.5f);
+    int32_t base_y = (int32_t)dh - sub_res - ph - pgap;
+    if (base_y < top_h + pad * 2) base_y = top_h + pad * 2;
+
+    boot_copy_trunc(out[n].label, sizeof(out[n].label), "^");
+    boot_copy_trunc(out[n].action, sizeof(out[n].action), "hud_fwd");
+    out[n].x = pad + pw + pgap;
+    out[n].y = base_y - ph - pgap;
+    out[n].w = pw;
+    out[n].h = ph;
+    n++;
+
+    boot_copy_trunc(out[n].label, sizeof(out[n].label), "<");
+    boot_copy_trunc(out[n].action, sizeof(out[n].action), "hud_left");
+    out[n].x = pad;
+    out[n].y = base_y;
+    out[n].w = pw;
+    out[n].h = ph;
+    n++;
+
+    boot_copy_trunc(out[n].label, sizeof(out[n].label), "v");
+    boot_copy_trunc(out[n].action, sizeof(out[n].action), "hud_back");
+    out[n].x = pad + pw + pgap;
+    out[n].y = base_y;
+    out[n].w = pw;
+    out[n].h = ph;
+    n++;
+
+    boot_copy_trunc(out[n].label, sizeof(out[n].label), ">");
+    boot_copy_trunc(out[n].action, sizeof(out[n].action), "hud_right");
+    out[n].x = pad + (pw + pgap) * 2;
+    out[n].y = base_y;
+    out[n].w = pw;
+    out[n].h = ph;
+    n++;
+
+    return n;
+}
+
+static void boot_apply_move_step(twd_boot_loop_state_t *st, int dir, float step) {
+    if (!st || dir <= 0) return;
+    float sy = sinf(st->cam_yaw);
+    float cy = cosf(st->cam_yaw);
+    if (dir == 1) {
+        st->cam_pan_x += sy * step;
+        st->cam_pan_z -= cy * step;
+    } else if (dir == 2) {
+        st->cam_pan_x -= sy * step;
+        st->cam_pan_z += cy * step;
+    } else if (dir == 3) {
+        st->cam_pan_x -= cy * step;
+        st->cam_pan_z -= sy * step;
+    } else if (dir == 4) {
+        st->cam_pan_x += cy * step;
+        st->cam_pan_z += sy * step;
+    }
+    (void)twd_kv_set("scene", "cam_panned", "1");
+}
 
 static void boot_handle_event(twd_boot_loop_state_t *st, const twd_win_event_t *ev) {
     if (!st || !ev) return;
@@ -833,26 +997,72 @@ static void boot_handle_event(twd_boot_loop_state_t *st, const twd_win_event_t *
                 }
             }
         }
-        if (action == TWD_TOUCH_DOWN && st->scenes) {
-            if (st->stats && strcmp(st->stats->active_scene, "ui_boot.scene") == 0 &&
-                twd_ttarch2_exists_mounted("ui_menuMain.scene")) {
-                st->menu_page = TWD_MENU_PAGE_MAIN;
-                st->menu_focus = 0;
-                boot_switch_to_scene(st, "ui_menuMain.scene");
-                return;
+        if (st->scenes && st->stats && strcmp(st->stats->active_scene, "ui_boot.scene") == 0 &&
+            action == TWD_TOUCH_DOWN && twd_ttarch2_exists_mounted("ui_menuMain.scene")) {
+            st->menu_page = TWD_MENU_PAGE_MAIN;
+            st->menu_focus = 0;
+            boot_switch_to_scene(st, "ui_menuMain.scene");
+            return;
+        }
+        if (st->scenes && st->stats && boot_is_gameplay_3d(st, st->stats->active_scene)) {
+            uint32_t dh = st->cfg.height ? st->cfg.height : 720u;
+            uint32_t dw = st->cfg.width ? st->cfg.width : 1280u;
+            float s = boot_ui_scale(dw, dh);
+            twd_boot_menu_btn_t hud_btns[TWD_BOOT_MAX_HUD_BTNS];
+            uint32_t hud_cnt = boot_get_hud_buttons(st, hud_btns, TWD_BOOT_MAX_HUD_BTNS);
+
+            if (action == TWD_TOUCH_UP || action == TWD_TOUCH_CANCEL) {
+                st->hud_hold_dir = 0;
             }
-            if (st->stats && boot_is_gameplay_3d(st, st->stats->active_scene)) {
+            if (action == TWD_TOUCH_DOWN) {
+                for (uint32_t hi = 0u; hi < hud_cnt; ++hi) {
+                    const twd_boot_menu_btn_t *hb = &hud_btns[hi];
+                    if (px >= hb->x && px < hb->x + hb->w && py >= hb->y && py < hb->y + hb->h) {
+                        st->touch_active = 0;
+                        if (strcmp(hb->action, "hud_menu") == 0) {
+                            if (twd_ttarch2_exists_mounted("ui_episodes.scene")) {
+                                st->menu_page = TWD_MENU_PAGE_EPISODES;
+                                boot_switch_to_scene(st, "ui_episodes.scene");
+                            } else if (twd_ttarch2_exists_mounted("ui_menuMain.scene")) {
+                                st->menu_page = TWD_MENU_PAGE_MAIN;
+                                boot_switch_to_scene(st, "ui_menuMain.scene");
+                            }
+                        } else if (strcmp(hb->action, "hud_next") == 0) {
+                            if (st->has_scene_landb) {
+                                boot_advance_dialogue(st, 1);
+                            }
+                        } else if (strcmp(hb->action, "hud_reset") == 0) {
+                            st->cam_pan_x = 0.0f;
+                            st->cam_pan_y = 0.0f;
+                            st->cam_pan_z = 0.0f;
+                            st->cam_yaw = 0.0f;
+                            st->cam_pitch = 0.0f;
+                        } else if (strcmp(hb->action, "hud_fwd") == 0) {
+                            st->hud_hold_dir = 1;
+                            boot_apply_move_step(st, 1, 0.35f);
+                        } else if (strcmp(hb->action, "hud_back") == 0) {
+                            st->hud_hold_dir = 2;
+                            boot_apply_move_step(st, 2, 0.35f);
+                        } else if (strcmp(hb->action, "hud_left") == 0) {
+                            st->hud_hold_dir = 3;
+                            boot_apply_move_step(st, 3, 0.35f);
+                        } else if (strcmp(hb->action, "hud_right") == 0) {
+                            st->hud_hold_dir = 4;
+                            boot_apply_move_step(st, 4, 0.35f);
+                        }
+                        return;
+                    }
+                }
                 if (st->opt_subtitles && (st->dlg_line[0] != '\0' || st->dlg_choices_open)) {
-                    uint32_t dh = st->cfg.height ? st->cfg.height : 720u;
-                    uint32_t dw = st->cfg.width ? st->cfg.width : 1280u;
-                    int32_t bar_h = st->dlg_choices_open ? 96 : 64;
-                    int32_t bar_y = (int32_t)dh - bar_h - 12;
+                    int32_t bar_h = (int32_t)((st->dlg_choices_open ? 116.0f : 72.0f) * s + 0.5f);
+                    int32_t pad = (int32_t)(20.0f * s + 0.5f);
+                    int32_t bar_y = (int32_t)dh - bar_h - (int32_t)(12.0f * s + 0.5f);
                     if (bar_y < 80) bar_y = 80;
-                    if (px >= 24 && px < (int32_t)dw - 24 && py >= bar_y && py < bar_y + bar_h) {
+                    if (px >= pad && px < (int32_t)dw - pad && py >= bar_y && py < bar_y + bar_h) {
                         if (st->dlg_choices_open) {
                             static const char *const k_tchoices[3] = {"Help AJ", "Check Area", "Stay Silent"};
-                            int32_t bar_w = (int32_t)dw - 48;
-                            int32_t rel_x = px - 24;
+                            int32_t bar_w = (int32_t)dw - pad * 2;
+                            int32_t rel_x = px - pad;
                             uint32_t ci = (bar_w > 0) ? (uint32_t)((rel_x * 3) / bar_w) : 0u;
                             if (ci > 2u) ci = 2u;
                             boot_copy_trunc(st->dlg_last_choice, sizeof(st->dlg_last_choice), k_tchoices[ci]);
@@ -865,51 +1075,78 @@ static void boot_handle_event(twd_boot_loop_state_t *st, const twd_win_event_t *
                         return;
                     }
                 }
+                st->touch_active = 1;
+                st->touch_moved_far = 0;
+                st->touch_down_x = px;
+                st->touch_down_y = py;
+                st->touch_last_x = px;
+                st->touch_last_y = py;
+                return;
             }
-            if (st->stats && boot_is_gameplay_3d(st, st->stats->active_scene) &&
-                st->scene_item_count > 0u) {
-                float cp[3], cyaw = 0.0f, cpitch = 0.0f;
-                boot_get_scene_camera(st, cp, &cyaw, &cpitch);
-                uint32_t dw = st->cfg.width ? st->cfg.width : 1280u;
-                uint32_t dh = st->cfg.height ? st->cfg.height : 720u;
-                float cy = cosf(cyaw), sy = sinf(cyaw);
-                float cpi = cosf(cpitch), spi = sinf(cpitch);
-                float rx = cy, rz = sy;
-                float fx = sy * cpi, fy = spi, fz = -cy * cpi;
-                float ux = -sy * spi, uy = cpi, uz = cy * spi;
-                float focal = ((float)dh * 0.5f) / tanf(55.0f * 0.5f * (3.14159265f / 180.0f));
-                float best_d2 = 1e30f;
-                int best_idx = -1;
-                for (uint32_t ii = 0u; ii < st->scene_item_count; ++ii) {
-                    const twd_boot_scene_item_t *it = &st->scene_items[ii];
-                    if (!it->active || it->is_bg || it->agent_name[0] == '\0') continue;
-                    float dx = it->world_pos[0] - cp[0];
-                    float dy = it->world_pos[1] - cp[1];
-                    float dz = it->world_pos[2] - cp[2];
-                    float vz = dx * fx + dy * fy + dz * fz;
-                    if (vz < 0.08f) continue;
-                    float vx = dx * rx + dz * rz;
-                    float vy = dx * ux + dy * uy + dz * uz;
-                    float sx = (float)dw * 0.5f + (vx / vz) * focal;
-                    float sy_s = (float)dh * 0.5f - (vy / vz) * focal;
-                    float d2 = (sx - (float)px) * (sx - (float)px) + (sy_s - (float)py) * (sy_s - (float)py);
-                    if (d2 < best_d2) {
-                        best_d2 = d2;
-                        best_idx = (int)ii;
+            if (action == TWD_TOUCH_MOVE && st->touch_active) {
+                int32_t dx = px - st->touch_last_x;
+                int32_t dy = py - st->touch_last_y;
+                st->touch_last_x = px;
+                st->touch_last_y = py;
+                int32_t dist = (px >= st->touch_down_x ? px - st->touch_down_x : st->touch_down_x - px) +
+                               (py >= st->touch_down_y ? py - st->touch_down_y : st->touch_down_y - py);
+                if (dist > (int32_t)(12.0f * s)) {
+                    st->touch_moved_far = 1;
+                }
+                if (st->touch_moved_far && (dx != 0 || dy != 0)) {
+                    st->cam_yaw += (float)dx * 0.0045f;
+                    st->cam_pitch -= (float)dy * 0.0035f;
+                    if (st->cam_pitch > 1.25f) st->cam_pitch = 1.25f;
+                    if (st->cam_pitch < -1.25f) st->cam_pitch = -1.25f;
+                    (void)twd_kv_set("scene", "cam_panned", "1");
+                }
+                return;
+            }
+            if (action == TWD_TOUCH_UP && st->touch_active) {
+                int was_tap = !st->touch_moved_far;
+                st->touch_active = 0;
+                if (was_tap && st->scene_item_count > 0u) {
+                    float cp[3], cyaw = 0.0f, cpitch = 0.0f;
+                    boot_get_scene_camera(st, cp, &cyaw, &cpitch);
+                    float cy = cosf(cyaw), sy = sinf(cyaw);
+                    float cpi = cosf(cpitch), spi = sinf(cpitch);
+                    float rx = cy, rz = sy;
+                    float fx = sy * cpi, fy = spi, fz = -cy * cpi;
+                    float ux = -sy * spi, uy = cpi, uz = cy * spi;
+                    float focal = ((float)dh * 0.5f) / tanf(55.0f * 0.5f * (3.14159265f / 180.0f));
+                    float best_d2 = 1e30f;
+                    int best_idx = -1;
+                    for (uint32_t ii = 0u; ii < st->scene_item_count; ++ii) {
+                        const twd_boot_scene_item_t *it = &st->scene_items[ii];
+                        if (!it->active || it->is_bg || it->agent_name[0] == '\0') continue;
+                        float dx = it->world_pos[0] - cp[0];
+                        float dy = it->world_pos[1] - cp[1];
+                        float dz = it->world_pos[2] - cp[2];
+                        float vz = dx * fx + dy * fy + dz * fz;
+                        if (vz < 0.08f) continue;
+                        float vx = dx * rx + dz * rz;
+                        float vy = dx * ux + dy * uy + dz * uz;
+                        float sx = (float)dw * 0.5f + (vx / vz) * focal;
+                        float sy_s = (float)dh * 0.5f - (vy / vz) * focal;
+                        float d2 = (sx - (float)px) * (sx - (float)px) + (sy_s - (float)py) * (sy_s - (float)py);
+                        if (d2 < best_d2) {
+                            best_d2 = d2;
+                            best_idx = (int)ii;
+                        }
+                    }
+                    if (best_idx >= 0) {
+                        boot_copy_trunc(st->selected_agent, sizeof(st->selected_agent),
+                                        st->scene_items[best_idx].agent_name);
+                        (void)twd_kv_set("ui", "last_hit", st->selected_agent);
+                        if (st->has_scene_landb) {
+                            boot_advance_dialogue(st, 1);
+                        }
+                        return;
                     }
                 }
-                if (best_idx >= 0) {
-                    size_t nl = strlen(st->scene_items[best_idx].agent_name);
-                    if (nl >= sizeof(st->selected_agent)) nl = sizeof(st->selected_agent) - 1u;
-                    memcpy(st->selected_agent, st->scene_items[best_idx].agent_name, nl);
-                    st->selected_agent[nl] = '\0';
-                    (void)twd_kv_set("ui", "last_hit", st->selected_agent);
-                    if (st->has_scene_landb) {
-                        boot_advance_dialogue(st, 1);
-                    }
-                    return;
-                }
             }
+        }
+        if (action == TWD_TOUCH_DOWN && st->scenes) {
             const char *pri = twd_scene_mgr_primary_name(st->scenes);
             twd_scene_t *psc = pri ? twd_scene_mgr_find(st->scenes, pri) : NULL;
             if (psc) {
@@ -945,6 +1182,13 @@ static void boot_on_tick(void *user, uint64_t dt_ns) {
     twd_win_event_t ev;
     while (twd_window_poll_event(&ev) != 0) {
         boot_handle_event(st, &ev);
+    }
+
+    if (st->hud_hold_dir != 0 && st->stats && boot_is_gameplay_3d(st, st->stats->active_scene)) {
+        float dt_s = (float)dt_ns * 1e-9f;
+        if (dt_s < 0.001f) dt_s = 0.016f;
+        if (dt_s > 0.05f) dt_s = 0.05f;
+        boot_apply_move_step(st, st->hud_hold_dir, dt_s * 5.0f);
     }
 
     if (st->audio) {
@@ -1059,7 +1303,7 @@ static twd_gfx_texture_t *boot_load_mesh_texture(
 }
 
 static void boot_free_scene_items(twd_boot_loop_state_t *st) {
-    if (!st) return;
+    if (!st || !st->scene_items) return;
     for (uint32_t ii = 0u; ii < st->scene_item_count; ++ii) {
         for (uint32_t ti = 0u; ti < TWD_D3DMESH_MAX_TEXTURES; ++ti) {
             if (st->scene_items[ii].batch_tex[ti]) {
@@ -1096,7 +1340,7 @@ static void boot_populate_scene_items(twd_boot_loop_state_t *st) {
         }
     }
 
-    if (!st->gfx) return;
+    if (!st->gfx || !st->scene_items) return;
     for (uint32_t ai = 0u; ai < psc->agent_count && st->scene_item_count < TWD_BOOT_MAX_SCENE_ITEMS; ++ai) {
         const twd_scene_agent_t *ag = &psc->agents[ai];
         if (ag->render_mesh[0] == '\0') continue;
@@ -1128,7 +1372,8 @@ static void boot_populate_scene_items(twd_boot_loop_state_t *st) {
                 it->scale[0] = ag->scale[0] > 0.0f ? ag->scale[0] : 1.0f;
                 it->scale[1] = ag->scale[1] > 0.0f ? ag->scale[1] : 1.0f;
                 it->scale[2] = ag->scale[2] > 0.0f ? ag->scale[2] : 1.0f;
-                it->is_bg = (strstr(ag->name, "Background") != NULL || wpos[2] <= -8.0f) ? 1 : 0;
+                it->is_bg = (!boot_is_gameplay_3d(st, pri) &&
+                             (strstr(ag->name, "Background") != NULL || wpos[2] <= -8.0f)) ? 1 : 0;
                 it->active = 1;
                 st->scene_item_count++;
                 if (st->stats) st->stats->boot_meshes_loaded++;
@@ -1151,12 +1396,18 @@ static void boot_populate_scene_items(twd_boot_loop_state_t *st) {
 
 static void boot_layout_menu_buttons(twd_boot_loop_state_t *st) {
     if (!st) return;
+    uint32_t dw = st->cfg.width ? st->cfg.width : 1280u;
     uint32_t dh = st->cfg.height ? st->cfg.height : 720u;
-    int32_t base_x = 56;
-    int32_t base_y = (dh >= 480u) ? 140 : 88;
-    int32_t btn_w = (dh >= 480u) ? 320 : 240;
-    int32_t btn_h = (dh >= 480u) ? 44 : 34;
-    int32_t step_y = btn_h + 12;
+    float s = boot_ui_scale(dw, dh);
+    int32_t base_x = (int32_t)(56.0f * s + 0.5f);
+    int32_t base_y = (int32_t)(((dh >= 480u) ? 140.0f : 88.0f) * s + 0.5f);
+    int32_t btn_w = (dh > 720u)
+        ? (int32_t)(520.0f * s + 0.5f)
+        : (int32_t)(((dh >= 480u) ? 320.0f : 240.0f) * s + 0.5f);
+    int32_t max_w = (int32_t)dw - base_x * 2;
+    if (max_w > 120 && btn_w > max_w) btn_w = max_w;
+    int32_t btn_h = (int32_t)(((dh >= 480u) ? 44.0f : 34.0f) * s + 0.5f);
+    int32_t step_y = btn_h + (int32_t)(12.0f * s + 0.5f);
     for (uint32_t i = 0u; i < st->menu_btn_count; ++i) {
         st->menu_btns[i].x = base_x;
         st->menu_btns[i].y = base_y + (int32_t)i * step_y;
@@ -1645,75 +1896,174 @@ static void boot_on_render(void *user, twd_gfx_device_t *gfx) {
     }
     if (st->has_boot_font || st->has_menu_font) {
         static const uint8_t k_white[4] = {255u, 255u, 255u, 255u};
-        static const uint8_t k_card_bg[4] = {20u, 24u, 32u, 195u};
-        static const uint8_t k_card_focus[4] = {92u, 62u, 22u, 225u};
+        static const uint8_t k_card_bg[4] = {20u, 24u, 32u, 200u};
+        static const uint8_t k_card_focus[4] = {92u, 62u, 22u, 230u};
+        static const uint8_t k_hud_bg[4] = {18u, 22u, 30u, 205u};
+        static const uint8_t k_hud_active[4] = {110u, 74u, 24u, 235u};
         static const uint8_t k_accent[4] = {235u, 175u, 55u, 255u};
-        static const uint8_t k_muted[4] = {195u, 200u, 210u, 240u};
+        static const uint8_t k_muted[4] = {205u, 210u, 220u, 245u};
+        float uis = boot_ui_scale(dw, dh);
         int boot_font_usable = (st->has_boot_font && (st->boot_font.ttf_ctx != NULL || st->boot_font.pages[0] != NULL));
         const twd_font_t *hdr_font = boot_font_usable ? &st->boot_font : (st->has_menu_font ? &st->menu_font : &st->boot_font);
         const twd_font_t *menu_font = st->has_menu_font ? &st->menu_font : hdr_font;
-        float hdr_scale = (hdr_font == &st->menu_font) ? 0.62f : 1.0f;
+        float hdr_scale = ((hdr_font == &st->menu_font) ? 0.62f : 1.0f) * uis;
+        float pad = 16.0f * uis;
         const char *label = (st->stats && st->stats->active_scene[0]) ? st->stats->active_scene : "Boot";
-        (void)twd_font_draw_text(gfx, hdr_font, 16.0f, 16.0f, hdr_scale, k_white, label);
+        (void)twd_font_draw_text(gfx, hdr_font, pad, pad, hdr_scale, k_white, label);
+        if (strcmp(label, "ui_boot.scene") == 0 && st->menu_btn_count == 0u) {
+#ifdef __ANDROID__
+            const char *boot_prompt = "TAP ANYWHERE TO START";
+#else
+            const char *boot_prompt = "PRESS ENTER OR CLICK TO START";
+#endif
+            float psc = ((menu_font == &st->menu_font) ? 0.85f : 1.0f) * uis;
+            float tw = twd_font_measure_text(menu_font, psc, boot_prompt);
+            float tx = ((float)dw - tw) * 0.5f;
+            if (tx < 16.0f * uis) tx = 16.0f * uis;
+            float ty = (float)dh - 84.0f * uis;
+            float pulse = 0.5f + 0.5f * sinf((float)((double)st->elapsed_ns * 1e-9) * 2.4f);
+            uint8_t pa = (uint8_t)(185.0f + 70.0f * pulse);
+            uint8_t sh_rgba[4];
+            sh_rgba[0] = 0u;
+            sh_rgba[1] = 0u;
+            sh_rgba[2] = 0u;
+            sh_rgba[3] = (uint8_t)((uint32_t)pa * 3u / 4u);
+            uint8_t fg_rgba[4];
+            fg_rgba[0] = 242u;
+            fg_rgba[1] = 238u;
+            fg_rgba[2] = 232u;
+            fg_rgba[3] = pa;
+            (void)twd_font_draw_text(gfx, menu_font, tx + 2.0f * uis, ty + 2.0f * uis,
+                                     psc, sh_rgba, boot_prompt);
+            (void)twd_font_draw_text(gfx, menu_font, tx, ty, psc, fg_rgba, boot_prompt);
+        }
         if (st->menu_btn_count == 0u && strcmp(label, "ui_boot.scene") != 0 &&
             strncmp(label, "ui_", 3u) != 0) {
-            (void)twd_font_draw_text(gfx, hdr_font, 16.0f, 40.0f, 0.85f, k_muted,
-                                     "WASD: Move  Q/E: Orbit  Space/N: Next Line  Click: Inspect  Backspace: Menu");
+#ifdef __ANDROID__
+            const char *hint_txt = "Drag: Look  |  Tap Object: Inspect  |  HUD: Move & Next Line";
+#else
+            const char *hint_txt = "WASD: Move  Q/E: Orbit  Drag/Click: Look/Inspect  Space: Next Line  Backspace: Menu";
+#endif
+            (void)twd_font_draw_text(gfx, hdr_font, pad, pad + 26.0f * uis, 0.82f * uis, k_muted, hint_txt);
             if (st->selected_agent[0] != '\0') {
                 char sel_buf[96];
                 static const char k_spfx[] = "Selected: ";
                 size_t sp = sizeof(k_spfx) - 1u;
                 memcpy(sel_buf, k_spfx, sp);
                 boot_copy_trunc(sel_buf + sp, sizeof(sel_buf) - sp, st->selected_agent);
-                (void)twd_font_draw_text(gfx, hdr_font, 16.0f, 64.0f, 0.9f, k_accent, sel_buf);
+                (void)twd_font_draw_text(gfx, hdr_font, pad, pad + 50.0f * uis, 0.88f * uis, k_accent, sel_buf);
+            }
+            {
+                twd_boot_menu_btn_t hud_btns[TWD_BOOT_MAX_HUD_BTNS];
+                uint32_t hud_cnt = boot_get_hud_buttons(st, hud_btns, TWD_BOOT_MAX_HUD_BTNS);
+                float htxt_sc = ((menu_font == &st->menu_font) ? 0.62f : 0.82f) * uis;
+                float hline_h = (menu_font->height > 0.0f) ? menu_font->height * htxt_sc : 18.0f * uis;
+                for (uint32_t hi = 0u; hi < hud_cnt; ++hi) {
+                    const twd_boot_menu_btn_t *hb = &hud_btns[hi];
+                    int active_pill = ((hi == 3u && st->hud_hold_dir == 1) ||
+                                       (hi == 4u && st->hud_hold_dir == 3) ||
+                                       (hi == 5u && st->hud_hold_dir == 2) ||
+                                       (hi == 6u && st->hud_hold_dir == 4));
+                    (void)twd_gfx_draw_rect(gfx, hb->x, hb->y, hb->w, hb->h,
+                                            active_pill ? k_hud_active : k_hud_bg);
+                    (void)twd_gfx_draw_rect(gfx, hb->x, hb->y, hb->w, (int32_t)(3.0f * uis + 0.5f), k_accent);
+                    float hty = (float)hb->y + ((float)hb->h - hline_h) * 0.5f;
+                    if (hty < (float)hb->y + 2.0f) hty = (float)hb->y + 2.0f;
+                    (void)twd_font_draw_text(gfx, menu_font, (float)hb->x + 10.0f * uis, hty,
+                                             htxt_sc, active_pill ? k_white : k_muted, hb->label);
+                }
             }
             if (st->opt_subtitles && (st->dlg_line[0] != '\0' || st->dlg_choices_open)) {
-                static const uint8_t k_sub_bg[4] = {10u, 12u, 16u, 215u};
-                int32_t bar_h = st->dlg_choices_open ? 96 : 64;
-                int32_t bar_y = (int32_t)dh - bar_h - 12;
+                static const uint8_t k_sub_bg[4] = {10u, 12u, 16u, 220u};
+                int32_t hpad = (int32_t)(20.0f * uis + 0.5f);
+                int32_t bar_h = (int32_t)((st->dlg_choices_open ? 116.0f : 72.0f) * uis + 0.5f);
+                int32_t bar_y = (int32_t)dh - bar_h - (int32_t)(12.0f * uis + 0.5f);
+                int32_t bar_w = (int32_t)dw - hpad * 2;
                 if (bar_y < 80) bar_y = 80;
-                (void)twd_gfx_draw_rect(gfx, 24, bar_y, (int32_t)dw - 48, bar_h, k_sub_bg);
+                (void)twd_gfx_draw_rect(gfx, hpad, bar_y, bar_w, bar_h, k_sub_bg);
+                (void)twd_gfx_draw_rect(gfx, hpad, bar_y, bar_w, (int32_t)(3.0f * uis + 0.5f), k_accent);
                 if (st->dlg_line[0] != '\0') {
-                    (void)twd_font_draw_text(gfx, menu_font, 40.0f, (float)(bar_y + 14),
-                                             (dh >= 480u) ? 0.72f : 0.6f, k_white, st->dlg_line);
+                    (void)twd_font_draw_text(gfx, menu_font, (float)hpad + 16.0f * uis,
+                                             (float)bar_y + 12.0f * uis,
+                                             ((dh >= 480u) ? 0.72f : 0.6f) * uis, k_white, st->dlg_line);
                 }
-                if (st->dlg_choices_open) {
-                    (void)twd_font_draw_text(gfx, hdr_font, 40.0f, (float)(bar_y + 54), 0.9f, k_accent,
-                                             "[1] Help AJ    [2] Check Area    [3] Stay Silent");
+                if (st->dlg_choices_open && bar_w > 90) {
+                    static const char *const k_c_lbls[3] = {"[1] Help AJ", "[2] Check Area", "[3] Stay Silent"};
+                    int32_t cgap = (int32_t)(10.0f * uis + 0.5f);
+                    int32_t cw = (bar_w - cgap * 4) / 3;
+                    int32_t ch = (int32_t)(42.0f * uis + 0.5f);
+                    int32_t cy = bar_y + bar_h - ch - (int32_t)(10.0f * uis + 0.5f);
+                    for (int ci = 0; ci < 3; ++ci) {
+                        int32_t cx = hpad + cgap + ci * (cw + cgap);
+                        (void)twd_gfx_draw_rect(gfx, cx, cy, cw, ch, k_card_focus);
+                        (void)twd_gfx_draw_rect(gfx, cx, cy, (int32_t)(4.0f * uis + 0.5f), ch, k_accent);
+                        (void)twd_font_draw_text(gfx, menu_font, (float)cx + 12.0f * uis,
+                                                 (float)cy + 10.0f * uis, 0.72f * uis, k_accent, k_c_lbls[ci]);
+                    }
                 }
             }
         }
         if (st->menu_btn_count > 0u) {
-            float txt_scale = (dh >= 480u) ? 0.85f : 0.68f;
-            float line_h = (menu_font->height > 0.0f) ? menu_font->height * txt_scale : 22.0f;
+            float txt_scale = ((dh >= 480u) ? 0.85f : 0.68f) * uis;
+            float line_h = (menu_font->height > 0.0f) ? menu_font->height * txt_scale : 22.0f * uis;
+            int32_t bar_w = (int32_t)(6.0f * uis + 0.5f);
+            float txt_off_x = 18.0f * uis;
             for (uint32_t bi = 0u; bi < st->menu_btn_count; ++bi) {
                 const twd_boot_menu_btn_t *b = &st->menu_btns[bi];
                 int focused = ((int32_t)bi == st->menu_focus);
                 (void)twd_gfx_draw_rect(gfx, b->x, b->y, b->w, b->h, focused ? k_card_focus : k_card_bg);
                 if (focused) {
-                    (void)twd_gfx_draw_rect(gfx, b->x, b->y, 6, b->h, k_accent);
+                    (void)twd_gfx_draw_rect(gfx, b->x, b->y, bar_w, b->h, k_accent);
                 }
                 float ty = (float)b->y + ((float)b->h - line_h) * 0.5f;
                 if (ty < (float)b->y + 4.0f) ty = (float)b->y + 4.0f;
-                (void)twd_font_draw_text(gfx, menu_font, (float)(b->x + 18), ty, txt_scale,
+                (void)twd_font_draw_text(gfx, menu_font, (float)b->x + txt_off_x, ty, txt_scale,
                                          focused ? k_white : k_muted, b->label);
             }
             if (st->menu_status[0] != '\0') {
                 const twd_boot_menu_btn_t *last = &st->menu_btns[st->menu_btn_count - 1u];
                 (void)twd_font_draw_text(gfx, menu_font, (float)last->x,
-                                         (float)(last->y + last->h + 16),
+                                         (float)(last->y + last->h) + 16.0f * uis,
                                          txt_scale * 0.85f, k_accent, st->menu_status);
             }
         }
-        if (st->scenes) {
+        if (st->scenes && strcmp(label, "ui_boot.scene") != 0) {
             const char *pri = twd_scene_mgr_primary_name(st->scenes);
             twd_scene_t *psc = pri ? twd_scene_mgr_find(st->scenes, pri) : NULL;
             if (psc) {
-                float uy = 48.0f;
+                float ui_sc = 0.58f * uis;
+                float ui_step = 20.0f * uis;
+                float uy = pad + 30.0f * uis;
+                size_t max_cols = (size_t)(((float)dw - 48.0f * uis) / (9.5f * uis));
+                if (max_cols < 32u) max_cols = 32u;
+                if (max_cols > 110u) max_cols = 110u;
                 for (uint32_t ai = 0u; ai < psc->agent_count; ++ai) {
-                    if (psc->agents[ai].visible && psc->agents[ai].ui_text[0] != '\0') {
-                        (void)twd_font_draw_text(gfx, hdr_font, 24.0f, uy, 1.0f, k_white, psc->agents[ai].ui_text);
-                        uy += 24.0f;
+                    const char *ut = psc->agents[ai].ui_text;
+                    if (!psc->agents[ai].visible || ut[0] == '\0') continue;
+#ifdef __ANDROID__
+                    if (strcmp(label, "ui_boot.scene") == 0 && strcmp(ut, "Click to Begin") == 0) {
+                        continue;
+                    }
+#endif
+                    size_t off = 0u;
+                    size_t ulen = strlen(ut);
+                    while (off < ulen) {
+                        char line[128];
+                        size_t take = ulen - off;
+                        if (take > max_cols) {
+                            take = max_cols;
+                            while (take > 16u && ut[off + take] != ' ' && ut[off + take - 1u] != ' ') {
+                                take--;
+                            }
+                            if (take == 16u && ut[off + take] != ' ') take = max_cols;
+                        }
+                        if (take >= sizeof(line)) take = sizeof(line) - 1u;
+                        memcpy(line, ut + off, take);
+                        line[take] = '\0';
+                        (void)twd_font_draw_text(gfx, hdr_font, pad, uy, ui_sc, k_muted, line);
+                        uy += ui_step;
+                        off += take;
+                        while (off < ulen && ut[off] == ' ') off++;
                     }
                 }
             }
@@ -1873,6 +2223,7 @@ int twd_game_boot_run(const twd_boot_config_t *cfg, twd_boot_stats_t *out_stats)
     }
     twd_boot_loop_state_t st;
     memset(&st, 0, sizeof(st));
+    st.scene_items = (twd_boot_scene_item_t *)calloc(TWD_BOOT_MAX_SCENE_ITEMS, sizeof(*st.scene_items));
     st.stats = &local_stats;
     st.scenes = twd_scene_mgr_create();
     st.save_mgr = twd_save_mgr_create(def_cfg.save_dir);
@@ -2150,7 +2501,13 @@ int twd_game_boot_run(const twd_boot_config_t *cfg, twd_boot_stats_t *out_stats)
     }
 
     /* 6. Ordered shutdown */
+    if (st.music_thread_started) {
+        (void)twd_thread_join(&st.music_thread, NULL);
+        st.music_thread_started = 0;
+    }
     boot_free_scene_items(&st);
+    free(st.scene_items);
+    st.scene_items = NULL;
     if (st.has_boot_mesh) {
         twd_d3dmesh_gpu_free(&st.boot_mesh_gpu);
         twd_d3dmesh_free(&st.boot_mesh);

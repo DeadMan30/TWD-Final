@@ -740,6 +740,43 @@ static const twd_gfx_texture_t *dm_batch_texture(
     return batch_textures[0];
 }
 
+typedef struct dm_cam_vert {
+    float wx, wy, wz;
+    float cx, cy, cz;
+    float u, v;
+} dm_cam_vert_t;
+
+static int dm_clip_near_z(const dm_cam_vert_t in_v[3], float near_z, dm_cam_vert_t out_v[4]) {
+    int out_cnt = 0;
+    for (int i = 0; i < 3; ++i) {
+        int j = (i + 1) % 3;
+        const dm_cam_vert_t *a = &in_v[i];
+        const dm_cam_vert_t *b = &in_v[j];
+        int in_a = (a->cz >= near_z);
+        int in_b = (b->cz >= near_z);
+        if (in_a && out_cnt < 4) {
+            out_v[out_cnt++] = *a;
+        }
+        if (in_a != in_b && out_cnt < 4) {
+            float denom = b->cz - a->cz;
+            float t = (fabsf(denom) > 1e-6f) ? ((near_z - a->cz) / denom) : 0.0f;
+            if (t < 0.0f) t = 0.0f;
+            if (t > 1.0f) t = 1.0f;
+            dm_cam_vert_t m;
+            m.wx = a->wx + (b->wx - a->wx) * t;
+            m.wy = a->wy + (b->wy - a->wy) * t;
+            m.wz = a->wz + (b->wz - a->wz) * t;
+            m.cx = a->cx + (b->cx - a->cx) * t;
+            m.cy = a->cy + (b->cy - a->cy) * t;
+            m.cz = near_z;
+            m.u  = a->u  + (b->u  - a->u)  * t;
+            m.v  = a->v  + (b->v  - a->v)  * t;
+            out_v[out_cnt++] = m;
+        }
+    }
+    return out_cnt;
+}
+
 int twd_d3dmesh_draw_camera_multi(
     twd_gfx_device_t *dev,
     const twd_d3dmesh_t *mesh,
@@ -785,9 +822,7 @@ int twd_d3dmesh_draw_camera_multi(
 
     uint32_t tri_cnt = icnt / 3u;
     for (uint32_t t = 0u; t < tri_cnt; ++t) {
-        float vx[3], vy[3], vz[3];
-        twd_gfx_vertex2d_t tv[3];
-        int visible = 1;
+        dm_cam_vert_t raw_v[3];
         for (int k = 0; k < 3; ++k) {
             uint32_t idx = dm_read_index(mesh, t * 3u + (uint32_t)k, vcnt);
             const uint8_t *vp = mesh->vertex_data + (size_t)idx * (size_t)mesh->vertex_stride;
@@ -795,35 +830,64 @@ int twd_d3dmesh_draw_camera_multi(
             float wy = dm_rd_f32(vp + 4u) * os[1] + op[1];
             float wz = dm_rd_f32(vp + 8u) * os[2] + op[2];
             float dx = wx - cp[0], dy = wy - cp[1], dz = wz - cp[2];
-            float cam_x = dx * rx + dy * ry + dz * rz;
-            float cam_y = dx * ux + dy * uy + dz * uz;
-            float cam_z = dx * fx + dy * fy + dz * fz;
-            if (cam_z < 0.08f) { visible = 0; break; }
-            vx[k] = wx; vy[k] = wy; vz[k] = wz;
-            tv[k].x = hbw + (cam_x / cam_z) * focal;
-            tv[k].y = hbh - (cam_y / cam_z) * focal;
-            tv[k].z = cam_z;
+            raw_v[k].wx = wx;
+            raw_v[k].wy = wy;
+            raw_v[k].wz = wz;
+            raw_v[k].cx = dx * rx + dy * ry + dz * rz;
+            raw_v[k].cy = dx * ux + dy * uy + dz * uz;
+            raw_v[k].cz = dx * fx + dy * fy + dz * fz;
             if (mesh->vertex_stride >= 32u) {
-                tv[k].u = dm_rd_f32(vp + 24u);
-                tv[k].v = dm_rd_f32(vp + 28u);
+                raw_v[k].u = dm_rd_f32(vp + 24u);
+                raw_v[k].v = dm_rd_f32(vp + 28u);
             } else if (mesh->vertex_stride >= 20u) {
-                tv[k].u = dm_rd_f32(vp + 12u);
-                tv[k].v = dm_rd_f32(vp + 16u);
+                raw_v[k].u = dm_rd_f32(vp + 12u);
+                raw_v[k].v = dm_rd_f32(vp + 16u);
             } else {
-                tv[k].u = 0.0f;
-                tv[k].v = 0.0f;
+                raw_v[k].u = 0.0f;
+                raw_v[k].v = 0.0f;
             }
         }
-        if (!visible) continue;
-        if ((tv[0].x < -64.0f && tv[1].x < -64.0f && tv[2].x < -64.0f) ||
-            (tv[0].x > (float)bb_w + 64.0f && tv[1].x > (float)bb_w + 64.0f && tv[2].x > (float)bb_w + 64.0f) ||
-            (tv[0].y < -64.0f && tv[1].y < -64.0f && tv[2].y < -64.0f) ||
-            (tv[0].y > (float)bb_h + 64.0f && tv[1].y > (float)bb_h + 64.0f && tv[2].y > (float)bb_h + 64.0f)) {
+
+        dm_cam_vert_t clipped[4];
+        int ccnt = 0;
+        if (raw_v[0].cz >= 0.08f && raw_v[1].cz >= 0.08f && raw_v[2].cz >= 0.08f) {
+            clipped[0] = raw_v[0];
+            clipped[1] = raw_v[1];
+            clipped[2] = raw_v[2];
+            ccnt = 3;
+        } else if (raw_v[0].cz < 0.08f && raw_v[1].cz < 0.08f && raw_v[2].cz < 0.08f) {
             continue;
+        } else {
+            ccnt = dm_clip_near_z(raw_v, 0.08f, clipped);
+            if (ccnt < 3) continue;
         }
-        dm_shade_triangle(vx, vy, vz, base_rgba, tv);
+
         const twd_gfx_texture_t *btex = dm_batch_texture(mesh, t * 3u, batch_textures, batch_texture_count);
-        (void)twd_gfx_draw_triangle_z(dev, btex, tv);
+        for (int tri_i = 1; tri_i + 1 < ccnt; ++tri_i) {
+            const dm_cam_vert_t *tri_pts[3];
+            tri_pts[0] = &clipped[0];
+            tri_pts[1] = &clipped[tri_i];
+            tri_pts[2] = &clipped[tri_i + 1];
+            float vx[3], vy[3], vz[3];
+            twd_gfx_vertex2d_t tv[3];
+            for (int k = 0; k < 3; ++k) {
+                const dm_cam_vert_t *cv = tri_pts[k];
+                vx[k] = cv->wx; vy[k] = cv->wy; vz[k] = cv->wz;
+                tv[k].x = hbw + (cv->cx / cv->cz) * focal;
+                tv[k].y = hbh - (cv->cy / cv->cz) * focal;
+                tv[k].z = cv->cz;
+                tv[k].u = cv->u;
+                tv[k].v = cv->v;
+            }
+            if ((tv[0].x < -64.0f && tv[1].x < -64.0f && tv[2].x < -64.0f) ||
+                (tv[0].x > (float)bb_w + 64.0f && tv[1].x > (float)bb_w + 64.0f && tv[2].x > (float)bb_w + 64.0f) ||
+                (tv[0].y < -64.0f && tv[1].y < -64.0f && tv[2].y < -64.0f) ||
+                (tv[0].y > (float)bb_h + 64.0f && tv[1].y > (float)bb_h + 64.0f && tv[2].y > (float)bb_h + 64.0f)) {
+                continue;
+            }
+            dm_shade_triangle(vx, vy, vz, base_rgba, tv);
+            (void)twd_gfx_draw_triangle_z(dev, btex, tv);
+        }
     }
     return 0;
 }

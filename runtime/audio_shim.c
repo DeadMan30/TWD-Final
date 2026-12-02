@@ -817,10 +817,16 @@ int twd_audio_play_bank_event(
         }
         (void)twd_audio_channel_set_volume(ch, volume);
         if (is_music) {
-            if (sys->sw_music_channel) (void)twd_audio_channel_stop(sys->sw_music_channel);
-            if (sys->sw_music_sound) twd_audio_sound_release(sys->sw_music_sound);
+            twd_audio_channel_t *old_ch = NULL;
+            twd_audio_sound_t *old_snd = NULL;
+            audio_lock(sys);
+            old_ch = sys->sw_music_channel;
+            old_snd = sys->sw_music_sound;
             sys->sw_music_sound = snd;
             sys->sw_music_channel = ch;
+            audio_unlock(sys);
+            if (old_ch) (void)twd_audio_channel_stop(old_ch);
+            if (old_snd) twd_audio_sound_release(old_snd);
         }
         return 0;
     }

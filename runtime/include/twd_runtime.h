@@ -362,6 +362,10 @@ int twd_font_parse_memory(const void *data, size_t size, twd_font_t *out);
 void twd_font_free(twd_font_t *font);
 const twd_font_glyph_t *twd_font_find_glyph(const twd_font_t *font, uint32_t codepoint);
 int twd_font_attach_page(twd_font_t *font, uint32_t page_index, const twd_gfx_texture_t *tex);
+float twd_font_measure_text(
+    const twd_font_t *font,
+    float scale,
+    const char *utf8_text);
 float twd_font_draw_text(
     twd_gfx_device_t *dev,
     const twd_font_t *font,
@@ -390,6 +394,12 @@ int twd_gfx_draw_sprite(
     int32_t dx, int32_t dy, int32_t dw, int32_t dh,
     const uint8_t rgba_tint[4]);
 int twd_gfx_draw_alpha8(
+    twd_gfx_device_t *dev,
+    const uint8_t *alpha,
+    int32_t w, int32_t h,
+    int32_t dx, int32_t dy,
+    const uint8_t rgba[4]);
+int twd_gfx_draw_alpha8_hw(
     twd_gfx_device_t *dev,
     const uint8_t *alpha,
     int32_t w, int32_t h,

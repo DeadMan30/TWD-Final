@@ -1327,6 +1327,40 @@ static uint32_t next_utf8_cp(const char **p) {
     return (uint32_t)c0;
 }
 
+float twd_font_measure_text(
+    const twd_font_t *font,
+    float scale,
+    const char *utf8_text) {
+    if (!font || !utf8_text || scale <= 0.0f) return 0.0f;
+    twd_ttf_ctx_t *ttf = (twd_ttf_ctx_t *)font->ttf_ctx;
+    float line_w = 0.0f;
+    float max_w = 0.0f;
+    const char *p = utf8_text;
+    while (*p) {
+        uint32_t cp = next_utf8_cp(&p);
+        if (cp == '\n') {
+            if (line_w > max_w) max_w = line_w;
+            line_w = 0.0f;
+            continue;
+        }
+        const twd_font_glyph_t *g = twd_font_find_glyph(font, cp);
+        if (!g && ttf) {
+            float target_px = ttf->default_px * scale;
+            const ttf_glyph_cache_entry_t *cg = ttf_get_glyph(ttf, cp, target_px);
+            if (cg) {
+                line_w += (cg->x_adv > 0.0f) ? cg->x_adv : (8.0f * scale);
+                continue;
+            }
+        }
+        if (!g) {
+            line_w += 8.0f * scale;
+            continue;
+        }
+        line_w += (g->x_advance > 0.0f ? g->x_advance : g->width) * scale;
+    }
+    return (line_w > max_w) ? line_w : max_w;
+}
+
 float twd_font_draw_text(
     twd_gfx_device_t *dev,
     const twd_font_t *font,
@@ -1368,7 +1402,7 @@ float twd_font_draw_text(
                     float baseline_y = pen_y + (float)cg->px_round * ttf->ascent_ratio;
                     int32_t dx = (int32_t)(pen_x + (float)cg->x_off + 0.5f);
                     int32_t dy = (int32_t)(baseline_y + (float)cg->y_off + 0.5f);
-                    (void)twd_gfx_draw_alpha8(dev, cg->alpha, cg->gw, cg->gh, dx, dy, col);
+                    (void)twd_gfx_draw_alpha8_hw(dev, cg->alpha, cg->gw, cg->gh, dx, dy, col);
                 }
                 pen_x += (cg->x_adv > 0.0f) ? cg->x_adv : (8.0f * scale);
                 continue;
