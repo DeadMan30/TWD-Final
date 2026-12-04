@@ -14,6 +14,13 @@ static uint64_t sc_rd_u64(const uint8_t *p) {
     return (uint64_t)sc_rd_u32(p) | ((uint64_t)sc_rd_u32(p + 4u) << 32u);
 }
 
+static float sc_rd_f32(const uint8_t *p) {
+    uint32_t v = sc_rd_u32(p);
+    float f = 0.0f;
+    memcpy(&f, &v, sizeof(f));
+    return f;
+}
+
 static void sc_copy_str(char *dst, size_t cap, const char *src) {
     if (!dst || cap == 0u) return;
     if (!src) {
@@ -66,18 +73,28 @@ static void sc_populate_agent_fields(twd_scene_agent_t *ag) {
     ag->scale[0] = 1.0f;
     ag->scale[1] = 1.0f;
     ag->scale[2] = 1.0f;
+    ag->rot[0] = 0.0f;
+    ag->rot[1] = 0.0f;
+    ag->rot[2] = 0.0f;
+    ag->rot[3] = 1.0f;
+    ag->has_rot = 0;
     ag->visible = twd_propset_get_bool(&ag->props, "Visible", 1);
     const twd_prop_entry_t *rv = twd_propset_find(&ag->props, "Runtime: Visible");
     if (rv && rv->kind == TWD_PROP_BOOL) {
         ag->visible = rv->val.b ? 1 : 0;
     }
-    /* Retail scene hidden flag (0x2aa2de83fb51649c): 0x31=1 means hidden */
-    const twd_prop_entry_t *rh = twd_propset_find_crc(&ag->props, 0x2aa2de83fb51649cULL);
-    if (rh && rh->kind == TWD_PROP_BOOL && rh->val.b != 0) {
-        ag->visible = 0;
-    }
 
     (void)twd_propset_get_vec3(&ag->props, "Agent Position", ag->pos);
+    const twd_prop_entry_t *arot = twd_propset_find(&ag->props, "Agent Rotation");
+    if (!arot) arot = twd_propset_find(&ag->props, "Quaternion");
+    if (arot && arot->kind == TWD_PROP_VEC4) {
+        float qn = arot->val.vec[0] * arot->val.vec[0] + arot->val.vec[1] * arot->val.vec[1] +
+                   arot->val.vec[2] * arot->val.vec[2] + arot->val.vec[3] * arot->val.vec[3];
+        if (qn > 1e-6f) {
+            memcpy(ag->rot, arot->val.vec, sizeof(ag->rot));
+            ag->has_rot = 1;
+        }
+    }
     const twd_prop_entry_t *att = twd_propset_find_crc(&ag->props, 0xcdab21b527f20135ULL);
     if (att) {
         if (att->kind == TWD_PROP_STR && att->val.str && att->val.str[0] != '\0') {
@@ -86,6 +103,12 @@ static void sc_populate_agent_fields(twd_scene_agent_t *ag) {
         ag->pos[0] = att->aux_vec[0];
         ag->pos[1] = att->aux_vec[1];
         ag->pos[2] = att->aux_vec[2];
+        float qn = att->aux_quat[0] * att->aux_quat[0] + att->aux_quat[1] * att->aux_quat[1] +
+                   att->aux_quat[2] * att->aux_quat[2] + att->aux_quat[3] * att->aux_quat[3];
+        if (qn > 1e-6f) {
+            memcpy(ag->rot, att->aux_quat, sizeof(ag->rot));
+            ag->has_rot = 1;
+        }
     }
 
     const twd_prop_entry_t *asc = twd_propset_find(&ag->props, "Render Axis Scale");
@@ -377,6 +400,10 @@ int twd_scene_mgr_add_agent(
     memset(ag, 0, sizeof(*ag));
     sc_copy_str(ag->name, sizeof(ag->name), agent_name);
     ag->visible = 1;
+    ag->rot[3] = 1.0f;
+    ag->scale[0] = 1.0f;
+    ag->scale[1] = 1.0f;
+    ag->scale[2] = 1.0f;
     if (pos) memcpy(ag->pos, pos, sizeof(ag->pos));
     return 0;
 }
@@ -419,6 +446,7 @@ void twd_landb_free(twd_landb_t *lb) {
     if (!lb) return;
     if (lb->entries) {
         for (uint32_t i = 0u; i < lb->entry_count; ++i) {
+            free(lb->entries[i].speaker);
             free(lb->entries[i].text);
         }
         free(lb->entries);
@@ -473,9 +501,24 @@ int twd_landb_parse_memory(const void *data, size_t size, twd_landb_t *out) {
         size_t ts = 0u, te = 0u;
         if (sc_read_block(buf, res_end, &p2, &ts, &te) != 0) break;
         size_t tp = ts;
-        if (sc_read_block(buf, te, &tp, NULL, NULL) != 0) break;
+        size_t ss = 0u, se = 0u;
+        if (sc_read_block(buf, te, &tp, &ss, &se) != 0) break;
         size_t ls = 0u, le = 0u;
         if (sc_read_block(buf, te, &tp, &ls, &le) != 0) break;
+
+        char *spk = NULL;
+        if (se - ss >= 4u) {
+            uint32_t slen = sc_rd_u32(buf + ss);
+            size_t avail = (se - ss) - 4u;
+            size_t cp = ((size_t)slen <= avail) ? (size_t)slen : avail;
+            spk = (char *)malloc(cp + 1u);
+            if (!spk) {
+                twd_landb_free(out);
+                return -1;
+            }
+            if (cp > 0u) memcpy(spk, buf + ss + 4u, cp);
+            spk[cp] = '\0';
+        }
 
         char *txt = NULL;
         if (le - ls >= 4u) {
@@ -484,6 +527,7 @@ int twd_landb_parse_memory(const void *data, size_t size, twd_landb_t *out) {
             size_t cp = ((size_t)slen <= avail) ? (size_t)slen : avail;
             txt = (char *)malloc(cp + 1u);
             if (!txt) {
+                free(spk);
                 twd_landb_free(out);
                 return -1;
             }
@@ -492,12 +536,14 @@ int twd_landb_parse_memory(const void *data, size_t size, twd_landb_t *out) {
         }
         /* Trailing per-entry metadata block */
         if (sc_read_block(buf, res_end, &p2, NULL, NULL) != 0) {
+            free(spk);
             free(txt);
             break;
         }
 
         out->entries[out->entry_count].res_id = rid;
         out->entries[out->entry_count].anim_crc64 = anim;
+        out->entries[out->entry_count].speaker = spk;
         out->entries[out->entry_count].text = txt;
         out->entry_count++;
         cur = p2;
@@ -531,6 +577,26 @@ void twd_landb_strip_markup(const char *src, char *dst, size_t cap) {
                 p = q + 1;
                 continue;
             }
+        } else if ((uint8_t)p[0] == 0xe2u && (uint8_t)p[1] == 0x80u && (uint8_t)p[2] != 0u) {
+            /* Normalize UTF-8 smart quotes/dashes/ellipsis so bitmap fonts without U+2018..U+2026 glyph slots stay legible */
+            uint8_t b2 = (uint8_t)p[2];
+            if (b2 == 0x98u || b2 == 0x99u) {
+                dst[out++] = '\'';
+                p += 3;
+                continue;
+            } else if (b2 == 0x9cu || b2 == 0x9du) {
+                dst[out++] = '"';
+                p += 3;
+                continue;
+            } else if (b2 == 0x93u || b2 == 0x94u) {
+                dst[out++] = '-';
+                p += 3;
+                continue;
+            } else if (b2 == 0xa6u) {
+                for (int ei = 0; ei < 3 && out + 1u < cap; ++ei) dst[out++] = '.';
+                p += 3;
+                continue;
+            }
         }
         if (*p == ' ' && out > 0u && dst[out - 1u] == ' ') {
             ++p;
@@ -540,4 +606,286 @@ void twd_landb_strip_markup(const char *src, char *dst, size_t cap) {
     }
     while (out > 0u && dst[out - 1u] == ' ') out--;
     dst[out] = '\0';
+}
+
+/* ---------- Dialogue Graph (.dlog) & Choreography (.chore) Parsers ---------- */
+
+typedef struct sc_dlog_idx {
+    uint32_t res_id;
+    uint32_t lb_idx;
+} sc_dlog_idx_t;
+
+static int sc_dlog_idx_cmp(const void *a, const void *b) {
+    const sc_dlog_idx_t *pa = (const sc_dlog_idx_t *)a;
+    const sc_dlog_idx_t *pb = (const sc_dlog_idx_t *)b;
+    if (pa->res_id < pb->res_id) return -1;
+    if (pa->res_id > pb->res_id) return 1;
+    return 0;
+}
+
+static void sc_u32_to_wav(uint32_t v, char *buf, size_t cap) {
+    char tmp[16];
+    size_t i = sizeof(tmp);
+    tmp[--i] = '\0';
+    do {
+        tmp[--i] = (char)('0' + (v % 10u));
+        v /= 10u;
+    } while (v != 0u && i > 0u);
+    size_t nl = sizeof(tmp) - 1u - i;
+    if (!buf || cap < nl + 5u) {
+        if (buf && cap > 0u) buf[0] = '\0';
+        return;
+    }
+    memcpy(buf, &tmp[i], nl);
+    memcpy(buf + nl, ".wav", 5u);
+}
+
+void twd_dlog_free(twd_dlog_t *dl) {
+    if (!dl) return;
+    free(dl->lines);
+    memset(dl, 0, sizeof(*dl));
+}
+
+int twd_dlog_parse_memory(const void *data, size_t size, const twd_landb_t *lb, twd_dlog_t *out) {
+    if (!data || !lb || !out || size < 24u) return -1;
+    memset(out, 0, sizeof(*out));
+    if (lb->entry_count == 0u || !lb->entries) return 0;
+
+    twd_metastream_header_t ms;
+    if (twd_metastream_parse_header(data, size, &ms) != 0) return -1;
+    const uint8_t *buf = (const uint8_t *)data;
+    size_t limit = size;
+    if (ms.default_size > 0u && ms.payload_offset <= size &&
+        (size_t)ms.default_size <= size - ms.payload_offset) {
+        limit = ms.payload_offset + (size_t)ms.default_size;
+    }
+
+    size_t pos = ms.payload_offset;
+    for (size_t k = pos; k + 16u <= limit && k < pos + 64u; ++k) {
+        uint32_t sl = sc_rd_u32(buf + k);
+        if (sl >= 5u && sl < sizeof(out->name) && k >= 4u &&
+            sc_rd_u32(buf + k - 4u) == sl + 8u && k + 4u + sl <= limit) {
+            if (k + 4u + sl >= 9u && memcmp(buf + k + sl - 1u, ".dlog", 5u) == 0) {
+                memcpy(out->name, buf + k + 4u, (size_t)sl);
+                out->name[sl] = '\0';
+                break;
+            }
+        }
+    }
+
+    sc_dlog_idx_t *idx_tab = (sc_dlog_idx_t *)malloc((size_t)lb->entry_count * sizeof(sc_dlog_idx_t));
+    if (!idx_tab) return -1;
+    uint32_t min_id = 0xffffffffu, max_id = 0u, valid_cnt = 0u;
+    for (uint32_t i = 0u; i < lb->entry_count; ++i) {
+        uint32_t rid = lb->entries[i].res_id;
+        if (rid == 0u) continue;
+        idx_tab[valid_cnt].res_id = rid;
+        idx_tab[valid_cnt].lb_idx = i;
+        if (rid < min_id) min_id = rid;
+        if (rid > max_id) max_id = rid;
+        valid_cnt++;
+    }
+    if (valid_cnt == 0u) {
+        free(idx_tab);
+        return 0;
+    }
+    qsort(idx_tab, (size_t)valid_cnt, sizeof(idx_tab[0]), sc_dlog_idx_cmp);
+
+    uint8_t *seen = (uint8_t *)calloc((size_t)lb->entry_count, 1u);
+    twd_dlog_line_t *raw_lines = (twd_dlog_line_t *)calloc((size_t)lb->entry_count, sizeof(twd_dlog_line_t));
+    if (!seen || !raw_lines) {
+        free(idx_tab);
+        free(seen);
+        free(raw_lines);
+        return -1;
+    }
+
+    uint32_t nlines = 0u;
+    for (size_t p = ms.payload_offset; p + 4u <= limit && nlines < lb->entry_count; ++p) {
+        uint32_t v = sc_rd_u32(buf + p);
+        if (v < min_id || v > max_id) continue;
+        uint32_t lo = 0u, hi = valid_cnt;
+        const sc_dlog_idx_t *hit = NULL;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2u;
+            if (idx_tab[mid].res_id < v) lo = mid + 1u;
+            else if (idx_tab[mid].res_id > v) hi = mid;
+            else { hit = &idx_tab[mid]; break; }
+        }
+        if (!hit || seen[hit->lb_idx]) continue;
+        seen[hit->lb_idx] = 1u;
+
+        const twd_landb_entry_t *le = &lb->entries[hit->lb_idx];
+        if (!le->text || le->text[0] == '\0') continue;
+
+        twd_dlog_line_t *dl = &raw_lines[nlines];
+        dl->dlog_offset = (uint32_t)p;
+        dl->res_id = le->res_id;
+        sc_copy_str(dl->speaker, sizeof(dl->speaker), le->speaker ? le->speaker : "");
+        twd_landb_strip_markup(le->text, dl->text, sizeof(dl->text));
+        for (size_t ci = 0u; dl->text[ci] != '\0'; ++ci) {
+            if (dl->text[ci] == '\n' || dl->text[ci] == '\r') dl->text[ci] = ' ';
+        }
+        if (dl->text[0] == '\0') continue;
+        char wav[32];
+        sc_u32_to_wav(le->res_id, wav, sizeof(wav));
+        dl->has_voice = (wav[0] != '\0' && twd_ttarch2_exists_mounted(wav)) ? 1 : 0;
+        nlines++;
+        p += 3u;
+    }
+
+    /* Detect first real interactive choice prompt group (2..4 empty-speaker options followed by spoken responses) */
+    for (uint32_t i = 0u; i + 2u < nlines && out->choice_count == 0u; ++i) {
+        if (raw_lines[i].has_voice || raw_lines[i].speaker[0] != '\0' || strlen(raw_lines[i].text) > 64u) continue;
+        uint32_t j = i;
+        while (j < nlines && (j - i) < TWD_DLOG_MAX_CHOICES &&
+               !raw_lines[j].has_voice && raw_lines[j].speaker[0] == '\0' &&
+               strlen(raw_lines[j].text) <= 64u &&
+               (j == i || ((raw_lines[j].dlog_offset - raw_lines[j - 1u].dlog_offset) >= 80u &&
+                           (raw_lines[j].dlog_offset - raw_lines[j - 1u].dlog_offset) <= 1024u))) {
+            j++;
+        }
+        uint32_t ccnt = j - i;
+        if (ccnt >= 2u) {
+            uint32_t resp_cnt = 0u;
+            for (uint32_t k = j; k < nlines && k < j + ccnt; ++k) {
+                if (raw_lines[k].speaker[0] != '\0' &&
+                    (raw_lines[k].dlog_offset - raw_lines[j - 1u].dlog_offset) <= 4096u) {
+                    resp_cnt++;
+                }
+            }
+            if (resp_cnt >= 1u) {
+                for (uint32_t c = 0u; c < ccnt; ++c) {
+                    twd_dlog_choice_t *ch = &out->choices[c];
+                    ch->res_id = raw_lines[i + c].res_id;
+                    sc_copy_str(ch->label, sizeof(ch->label), raw_lines[i + c].text);
+                    if (j + c < nlines) {
+                        ch->next_res_id = raw_lines[j + c].res_id;
+                        sc_copy_str(ch->speaker, sizeof(ch->speaker), raw_lines[j + c].speaker);
+                        sc_copy_str(ch->response, sizeof(ch->response), raw_lines[j + c].text);
+                    }
+                }
+                out->choice_count = ccnt;
+                out->choice_trigger_index = (i > 0u) ? (i - 1u) : 0u;
+            }
+        }
+    }
+
+    if (nlines > 0u) {
+        out->lines = (twd_dlog_line_t *)malloc((size_t)nlines * sizeof(twd_dlog_line_t));
+        if (out->lines) {
+            memcpy(out->lines, raw_lines, (size_t)nlines * sizeof(twd_dlog_line_t));
+            out->line_count = nlines;
+        }
+    }
+
+    free(idx_tab);
+    free(seen);
+    free(raw_lines);
+    return 0;
+}
+
+void twd_chore_free(twd_chore_t *ch) {
+    if (!ch) return;
+    memset(ch, 0, sizeof(*ch));
+}
+
+int twd_chore_parse_memory(const void *data, size_t size, twd_chore_t *out) {
+    if (!data || !out || size < 32u) return -1;
+    memset(out, 0, sizeof(*out));
+
+    twd_metastream_header_t ms;
+    if (twd_metastream_parse_header(data, size, &ms) != 0) return -1;
+    const uint8_t *buf = (const uint8_t *)data;
+    size_t limit = size;
+    if (ms.default_size > 0u && ms.payload_offset <= size &&
+        (size_t)ms.default_size <= size - ms.payload_offset) {
+        limit = ms.payload_offset + (size_t)ms.default_size;
+    }
+
+    size_t pos = ms.payload_offset;
+    size_t bs = 0u, be = 0u;
+    if (sc_read_block(buf, limit, &pos, &bs, &be) == 0) {
+        sc_read_meta_string(buf + bs, be - bs, out->name, sizeof(out->name));
+    }
+    if (pos + 12u <= limit) {
+        float len = sc_rd_f32(buf + pos + 4u);
+        if (len > 0.01f && len < 36000.0f) out->length_sec = len;
+        out->resource_count = sc_rd_u32(buf + pos + 8u);
+    }
+
+    /* Scan blocked ASCII identifiers inside .chore (scene name & ChoreAgent names) */
+    for (size_t p = ms.payload_offset; p + 12u <= limit; ++p) {
+        uint32_t sl = sc_rd_u32(buf + p);
+        if (sl < 3u || sl > 80u || p < 4u || sc_rd_u32(buf + p - 4u) != sl + 8u || p + 4u + sl > limit) {
+            continue;
+        }
+        int valid = 1;
+        for (uint32_t k = 0u; k < sl; ++k) {
+            uint8_t c = buf[p + 4u + k];
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-')) {
+                valid = 0;
+                break;
+            }
+        }
+        if (!valid) continue;
+
+        if (sl > 6u && memcmp(buf + p + 4u + sl - 6u, ".scene", 6u) == 0) {
+            if (out->scene_name[0] == '\0') {
+                size_t cp = (sl < sizeof(out->scene_name) - 1u) ? sl : (sizeof(out->scene_name) - 1u);
+                memcpy(out->scene_name, buf + p + 4u, cp);
+                out->scene_name[cp] = '\0';
+            }
+            p += 4u + sl - 1u;
+            continue;
+        }
+        if ((sl > 6u && memcmp(buf + p + 4u + sl - 6u, ".chore", 6u) == 0) ||
+            strncmp((const char *)(buf + p + 4u), "Style", 5u) == 0 ||
+            strstr((const char *)(buf + p + 4u), "Transition") != NULL) {
+            p += 4u + sl - 1u;
+            continue;
+        }
+        if (out->agent_count < TWD_CHORE_MAX_AGENTS) {
+            int dup = 0;
+            char cand[64];
+            size_t cp = (sl < sizeof(cand) - 1u) ? sl : (sizeof(cand) - 1u);
+            memcpy(cand, buf + p + 4u, cp);
+            cand[cp] = '\0';
+            for (uint32_t ai = 0u; ai < out->agent_count; ++ai) {
+                if (sc_str_eq_nocase(out->agents[ai].name, cand)) { dup = 1; break; }
+            }
+            if (!dup) {
+                twd_chore_agent_ref_t *ar = &out->agents[out->agent_count++];
+                memset(ar, 0, sizeof(*ar));
+                sc_copy_str(ar->name, sizeof(ar->name), cand);
+                ar->end_time = out->length_sec;
+                /* Look shortly ahead for Runtime: Visible override (0x9c3c5c9dcb9e790e -> '0'/'1') */
+                size_t scan_e = p + 4u + sl + 128u;
+                if (scan_e > limit) scan_e = limit;
+                for (size_t sp = p + 4u + sl; sp + 20u <= scan_e; ++sp) {
+                    if (sc_rd_u64(buf + sp) == 0x9c3c5c9dcb9e790eULL &&
+                        buf[sp + 8u] == 0x01u && (buf[sp + 9u] == '0' || buf[sp + 9u] == '1')) {
+                        ar->visible = (buf[sp + 9u] == '1') ? 1 : 0;
+                        ar->has_visible = 1;
+                        break;
+                    }
+                }
+            }
+        }
+        p += 4u + sl - 1u;
+    }
+    return 0;
+}
+
+void twd_chore_apply_scene(const twd_chore_t *ch, float time_sec, twd_scene_t *sc) {
+    if (!ch || !sc || time_sec < 0.0f) return;
+    for (uint32_t i = 0u; i < ch->agent_count; ++i) {
+        const twd_chore_agent_ref_t *ar = &ch->agents[i];
+        if (!ar->has_visible) continue;
+        twd_scene_agent_t *ag = twd_scene_find_agent(sc, ar->name);
+        if (ag) {
+            ag->visible = ar->visible ? 1 : 0;
+        }
+    }
 }

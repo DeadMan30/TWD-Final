@@ -930,6 +930,7 @@ typedef struct twd_prop_entry {
         int32_t irect[4];
     } val;
     float aux_vec[3];
+    float aux_quat[4];
 } twd_prop_entry_t;
 
 typedef struct twd_propset {
@@ -961,6 +962,8 @@ int twd_propset_get_vec3(const twd_propset_t *ps, const char *key, float out_xyz
 typedef struct twd_scene_agent {
     char name[128];
     float pos[3];
+    float rot[4];
+    int has_rot;
     int visible;
     char render_mesh[128];
     char ui_text[128];
@@ -1002,10 +1005,11 @@ uint32_t twd_scene_mgr_scene_count(const twd_scene_mgr_t *mgr);
 uint32_t twd_scene_mgr_total_agent_count(const twd_scene_mgr_t *mgr);
 const char *twd_scene_mgr_primary_name(const twd_scene_mgr_t *mgr);
 
-/* Telltale Language Database (.landb) Localization Parser */
+/* Telltale Language Database (.landb) Localization & Dialogue (.dlog) / Choreography (.chore) Parsers */
 typedef struct twd_landb_entry {
     uint32_t res_id;
     uint64_t anim_crc64;
+    char *speaker;
     char *text;
 } twd_landb_entry_t;
 
@@ -1019,10 +1023,63 @@ void twd_landb_free(twd_landb_t *lb);
 const char *twd_landb_find_text(const twd_landb_t *lb, uint32_t res_id);
 void twd_landb_strip_markup(const char *src, char *dst, size_t cap);
 
+#define TWD_DLOG_MAX_CHOICES 4u
+
+typedef struct twd_dlog_choice {
+    uint32_t res_id;
+    uint32_t next_res_id;
+    char label[96];
+    char speaker[64];
+    char response[160];
+} twd_dlog_choice_t;
+
+typedef struct twd_dlog_line {
+    uint32_t dlog_offset;
+    uint32_t res_id;
+    char speaker[64];
+    char text[200];
+    int has_voice;
+} twd_dlog_line_t;
+
+typedef struct twd_dlog {
+    char name[128];
+    uint32_t line_count;
+    twd_dlog_line_t *lines;
+    uint32_t choice_count;
+    twd_dlog_choice_t choices[TWD_DLOG_MAX_CHOICES];
+    uint32_t choice_trigger_index;
+} twd_dlog_t;
+
+int twd_dlog_parse_memory(const void *data, size_t size, const twd_landb_t *lb, twd_dlog_t *out);
+void twd_dlog_free(twd_dlog_t *dl);
+
+#define TWD_CHORE_MAX_AGENTS 32u
+
+typedef struct twd_chore_agent_ref {
+    char name[64];
+    float start_time;
+    float end_time;
+    int visible;
+    int has_visible;
+} twd_chore_agent_ref_t;
+
+typedef struct twd_chore {
+    char name[128];
+    char scene_name[128];
+    float length_sec;
+    uint32_t resource_count;
+    uint32_t agent_count;
+    twd_chore_agent_ref_t agents[TWD_CHORE_MAX_AGENTS];
+} twd_chore_t;
+
+int twd_chore_parse_memory(const void *data, size_t size, twd_chore_t *out);
+void twd_chore_free(twd_chore_t *ch);
+void twd_chore_apply_scene(const twd_chore_t *ch, float time_sec, twd_scene_t *sc);
+
 /* Telltale D3DMesh (.d3dmesh / T3MeshData / T3GFXBuffer) parser, VB/IB GPU upload & wire/shaded draw */
 #define TWD_D3DMESH_MAX_BATCHES   64u
-#define TWD_D3DMESH_MAX_TEXTURES  16u
-#define TWD_D3DMESH_MAX_MATERIALS 16u
+#define TWD_D3DMESH_MAX_TEXTURES  32u
+#define TWD_D3DMESH_MAX_MATERIALS 32u
 
 typedef struct twd_d3dmesh_batch {
     uint32_t base_index;
@@ -1054,6 +1111,8 @@ typedef struct twd_d3dmesh {
     uint64_t texture_crcs[TWD_D3DMESH_MAX_TEXTURES];
     uint32_t material_count;
     char materials[TWD_D3DMESH_MAX_MATERIALS][128];
+    uint64_t material_crcs[TWD_D3DMESH_MAX_MATERIALS];
+    uint64_t material_base_crcs[TWD_D3DMESH_MAX_MATERIALS];
     uint8_t *vertex_data;
     size_t vertex_bytes;
     uint32_t index_count;
@@ -1108,6 +1167,19 @@ int twd_d3dmesh_draw_camera_multi(
     float cam_pitch,
     float fov_deg,
     const float obj_pos[3],
+    const float obj_scale[3],
+    const uint8_t rgba[4]);
+int twd_d3dmesh_draw_camera_xform(
+    twd_gfx_device_t *dev,
+    const twd_d3dmesh_t *mesh,
+    const twd_gfx_texture_t *const *batch_textures,
+    uint32_t batch_texture_count,
+    const float cam_pos[3],
+    float cam_yaw,
+    float cam_pitch,
+    float fov_deg,
+    const float obj_pos[3],
+    const float obj_quat_or_null[4],
     const float obj_scale[3],
     const uint8_t rgba[4]);
 

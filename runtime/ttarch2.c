@@ -935,7 +935,15 @@ static int propset_read_value(const uint8_t *b, size_t *pos, size_t limit,
         *pos += 8u; /* parent node symbol */
         uint32_t tfm_blk = rd_u32(b + *pos);
         if (tfm_blk < 4u || (size_t)tfm_blk > limit - *pos) { free(s); return -1; }
+        ent->aux_quat[0] = 0.0f;
+        ent->aux_quat[1] = 0.0f;
+        ent->aux_quat[2] = 0.0f;
+        ent->aux_quat[3] = 1.0f;
         if (tfm_blk >= 32u) {
+            ent->aux_quat[0] = rd_f32_le(b + *pos + 4u);
+            ent->aux_quat[1] = rd_f32_le(b + *pos + 8u);
+            ent->aux_quat[2] = rd_f32_le(b + *pos + 12u);
+            ent->aux_quat[3] = rd_f32_le(b + *pos + 16u);
             ent->aux_vec[0] = rd_f32_le(b + *pos + 20u);
             ent->aux_vec[1] = rd_f32_le(b + *pos + 24u);
             ent->aux_vec[2] = rd_f32_le(b + *pos + 28u);

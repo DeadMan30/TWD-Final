@@ -118,11 +118,18 @@ static void dm_parse_materials_block(const uint8_t *blk, size_t blk_len, twd_d3d
         size_t rem_items = (size_t)(cnt - i);
         size_t stride = (blk_len - pos) / rem_items;
         if (stride >= 16u) {
-            uint32_t mblk = dm_rd_u32(blk + pos + 8u);
-            uint32_t mlen = dm_rd_u32(blk + pos + 12u);
-            if (mblk >= 8u && mblk <= stride - 8u && mlen == mblk - 8u) {
-                dm_read_string(blk + pos + 12u, (size_t)mblk - 4u,
-                               out->materials[out->material_count], 128u);
+            uint32_t mi = out->material_count;
+            if (stride >= 76u) {
+                out->material_crcs[mi] = dm_rd_u64(blk + pos + 4u);
+                out->material_base_crcs[mi] = dm_rd_u64(blk + pos + 12u);
+            } else {
+                uint32_t mblk = dm_rd_u32(blk + pos + 8u);
+                uint32_t mlen = dm_rd_u32(blk + pos + 12u);
+                if (mblk >= 8u && mblk <= stride - 8u && mlen == mblk - 8u) {
+                    dm_read_string(blk + pos + 12u, (size_t)mblk - 4u,
+                                   out->materials[mi], 128u);
+                    out->material_crcs[mi] = twd_crc64(0ULL, out->materials[mi]);
+                }
             }
             out->material_count++;
             pos += stride;
@@ -252,35 +259,6 @@ int twd_d3dmesh_parse_memory(const void *data, size_t size, twd_d3dmesh_t *out) 
     }
     size_t mp = md_start;
 
-    /* Scan embedded mInternalResources (saved_after_header .. md_start) for material diffuse texture Handle CRC64s */
-    if (saved_after_header < md_start && md_start - saved_after_header >= 16u) {
-        static const uint64_t k_diff_keys[3] = {
-            0x8648fa82d1dbee1aULL, /* "Material - Diffuse Texture" */
-            0xa6d9cf9425366f5fULL, /* "Diffuse Texture" */
-            0xb38c7b2d005540eeULL  /* "Base Texture" */
-        };
-        size_t scan_end = md_start - 16u;
-        for (size_t si = saved_after_header; si <= scan_end && out->texture_count < TWD_D3DMESH_MAX_TEXTURES; ++si) {
-            uint64_t kcrc = dm_rd_u64(buf + si);
-            int is_key = 0;
-            for (int ki = 0; ki < 3; ++ki) {
-                if (kcrc == k_diff_keys[ki]) { is_key = 1; break; }
-            }
-            if (!is_key) continue;
-            uint64_t tcrc = dm_rd_u64(buf + si + 8u);
-            if (tcrc != 0ULL && tcrc != 0xffffffffffffffffULL) {
-                int dup = 0;
-                for (uint32_t ti = 0u; ti < out->texture_count; ++ti) {
-                    if (out->texture_crcs[ti] == tcrc) { dup = 1; break; }
-                }
-                if (!dup) {
-                    out->texture_crcs[out->texture_count] = tcrc;
-                    out->texture_count++;
-                }
-            }
-        }
-    }
-
     /* mLODs (blocked DCArray<T3MeshLOD>) */
     size_t lods_s = 0u, lods_e = 0u;
     if (dm_read_block(buf, md_end, &mp, &lods_s, &lods_e) != 0) return -1;
@@ -301,8 +279,14 @@ int twd_d3dmesh_parse_memory(const void *data, size_t size, twd_d3dmesh_t *out) 
                     if (!out->batches) return -1;
                     for (uint32_t bi = 0u; bi < bc; ++bi) {
                         const uint8_t *bp = buf + b0_s + 4u + (size_t)bi * stride;
-                        if (stride >= 76u) {
-                            /* Retail v55 T3MeshBatch: bbox(24B) + bsphere(20B) + min/maxVert(8B) + base/start/prims/indices */
+                        if (stride >= 84u) {
+                            /* Retail v55 T3MeshBatch (88B): bbox(24B) + bsphere(24B) + min/maxVert(8B) + base/start/prims/indices/unk/unk/matIdx */
+                            out->batches[bi].base_index = dm_rd_u32(bp + 56u);
+                            out->batches[bi].start_index = dm_rd_u32(bp + 60u);
+                            out->batches[bi].num_primitives = dm_rd_u32(bp + 64u);
+                            out->batches[bi].num_indices = dm_rd_u32(bp + 68u);
+                            out->batches[bi].material_index = dm_rd_i32(bp + 80u);
+                        } else if (stride >= 76u) {
                             out->batches[bi].base_index = dm_rd_u32(bp + 52u);
                             out->batches[bi].start_index = dm_rd_u32(bp + 56u);
                             out->batches[bi].num_primitives = dm_rd_u32(bp + 60u);
@@ -353,6 +337,67 @@ int twd_d3dmesh_parse_memory(const void *data, size_t size, twd_d3dmesh_t *out) 
             dm_parse_textures_block(buf + c_s, c_e - c_s, out);
         } else if (ci == 1) {
             dm_parse_materials_block(buf + c_s, c_e - c_s, out);
+        }
+    }
+
+    /* Resolve per-material diffuse texture CRCs from mInternalResources (saved_after_header .. md_start) */
+    if (saved_after_header < md_start && md_start - saved_after_header >= 24u) {
+        static const uint64_t k_diff_keys[3] = {
+            0x8648fa82d1dbee1aULL, /* "Material - Diffuse Texture" */
+            0xa6d9cf9425366f5fULL, /* "Diffuse Texture" */
+            0xb38c7b2d005540eeULL  /* "Base Texture" */
+        };
+        size_t irp = saved_after_header;
+        uint32_t ir_cnt = dm_rd_u32(buf + irp);
+        irp += 4u;
+        if (ir_cnt > 0u && ir_cnt <= 256u && out->material_count > 0u) {
+            for (uint32_t ii = 0u; ii < ir_cnt && irp + 20u <= md_start; ++ii) {
+                uint64_t sym = dm_rd_u64(buf + irp);
+                uint32_t bsz = dm_rd_u32(buf + irp + 16u);
+                if (bsz < 4u) break;
+                size_t pay_s = irp + 20u;
+                size_t pay_e = (bsz <= md_start - (irp + 16u)) ? (irp + 16u + (size_t)bsz) : md_start;
+                uint64_t diff_tex = 0ULL;
+                if (pay_s + 16u <= pay_e) {
+                    for (size_t si = pay_s; si + 16u <= pay_e; ++si) {
+                        uint64_t kcrc = dm_rd_u64(buf + si);
+                        if (kcrc == k_diff_keys[0] || kcrc == k_diff_keys[1] || kcrc == k_diff_keys[2]) {
+                            uint64_t v = dm_rd_u64(buf + si + 8u);
+                            if (v != 0ULL && v != 0xffffffffffffffffULL) {
+                                diff_tex = v;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (diff_tex != 0ULL) {
+                    for (uint32_t mi = 0u; mi < out->material_count && mi < TWD_D3DMESH_MAX_TEXTURES; ++mi) {
+                        if (out->material_crcs[mi] == sym || out->material_base_crcs[mi] == sym) {
+                            out->texture_crcs[mi] = diff_tex;
+                            if (mi + 1u > out->texture_count) out->texture_count = mi + 1u;
+                        }
+                    }
+                }
+                irp = pay_e;
+            }
+        }
+        if (out->texture_count == 0u) {
+            size_t scan_end = md_start - 16u;
+            for (size_t si = saved_after_header; si <= scan_end && out->texture_count < TWD_D3DMESH_MAX_TEXTURES; ++si) {
+                uint64_t kcrc = dm_rd_u64(buf + si);
+                if (kcrc != k_diff_keys[0] && kcrc != k_diff_keys[1] && kcrc != k_diff_keys[2]) continue;
+                uint64_t tcrc = dm_rd_u64(buf + si + 8u);
+                if (tcrc != 0ULL && tcrc != 0xffffffffffffffffULL) {
+                    int dup = 0;
+                    for (uint32_t ti = 0u; ti < out->texture_count; ++ti) {
+                        if (out->texture_crcs[ti] == tcrc) { dup = 1; break; }
+                    }
+                    if (!dup) {
+                        out->texture_crcs[out->texture_count] = tcrc;
+                        out->texture_count++;
+                    }
+                }
+            }
         }
     }
     /* Optional mVertexStreams DCArray or uint32 */
@@ -777,7 +822,7 @@ static int dm_clip_near_z(const dm_cam_vert_t in_v[3], float near_z, dm_cam_vert
     return out_cnt;
 }
 
-int twd_d3dmesh_draw_camera_multi(
+int twd_d3dmesh_draw_camera_xform(
     twd_gfx_device_t *dev,
     const twd_d3dmesh_t *mesh,
     const twd_gfx_texture_t *const *batch_textures,
@@ -787,6 +832,7 @@ int twd_d3dmesh_draw_camera_multi(
     float cam_pitch,
     float fov_deg,
     const float obj_pos[3],
+    const float obj_quat_or_null[4],
     const float obj_scale[3],
     const uint8_t rgba[4]) {
     if (!dev || !mesh || !mesh->vertex_data || mesh->vertex_stride < 12u ||
@@ -808,6 +854,25 @@ int twd_d3dmesh_draw_camera_multi(
     const float *os = obj_scale ? obj_scale : k_def_sc;
     const uint8_t *base_rgba = rgba ? rgba : k_def_rgba;
 
+    float qx = 0.0f, qy = 0.0f, qz = 0.0f, qw = 1.0f;
+    int has_quat = 0;
+    if (obj_quat_or_null) {
+        float ql2 = obj_quat_or_null[0] * obj_quat_or_null[0] +
+                    obj_quat_or_null[1] * obj_quat_or_null[1] +
+                    obj_quat_or_null[2] * obj_quat_or_null[2] +
+                    obj_quat_or_null[3] * obj_quat_or_null[3];
+        if (ql2 > 1e-6f) {
+            float inv = 1.0f / sqrtf(ql2);
+            qx = obj_quat_or_null[0] * inv;
+            qy = obj_quat_or_null[1] * inv;
+            qz = obj_quat_or_null[2] * inv;
+            qw = obj_quat_or_null[3] * inv;
+            if (fabsf(qx) > 1e-4f || fabsf(qy) > 1e-4f || fabsf(qz) > 1e-4f) {
+                has_quat = 1;
+            }
+        }
+    }
+
     float cy = cosf(cam_yaw), sy = sinf(cam_yaw);
     float cpitch = cosf(cam_pitch), spitch = sinf(cam_pitch);
     float rx = cy, ry = 0.0f, rz = sy;
@@ -826,9 +891,23 @@ int twd_d3dmesh_draw_camera_multi(
         for (int k = 0; k < 3; ++k) {
             uint32_t idx = dm_read_index(mesh, t * 3u + (uint32_t)k, vcnt);
             const uint8_t *vp = mesh->vertex_data + (size_t)idx * (size_t)mesh->vertex_stride;
-            float wx = dm_rd_f32(vp + 0u) * os[0] + op[0];
-            float wy = dm_rd_f32(vp + 4u) * os[1] + op[1];
-            float wz = dm_rd_f32(vp + 8u) * os[2] + op[2];
+            float lx = dm_rd_f32(vp + 0u) * os[0];
+            float ly = dm_rd_f32(vp + 4u) * os[1];
+            float lz = dm_rd_f32(vp + 8u) * os[2];
+            if (has_quat) {
+                float tx = 2.0f * (qy * lz - qz * ly);
+                float ty = 2.0f * (qz * lx - qx * lz);
+                float tz = 2.0f * (qx * ly - qy * lx);
+                float vx_r = lx + qw * tx + (qy * tz - qz * ty);
+                float vy_r = ly + qw * ty + (qz * tx - qx * tz);
+                float vz_r = lz + qw * tz + (qx * ty - qy * tx);
+                lx = vx_r;
+                ly = vy_r;
+                lz = vz_r;
+            }
+            float wx = lx + op[0];
+            float wy = ly + op[1];
+            float wz = lz + op[2];
             float dx = wx - cp[0], dy = wy - cp[1], dz = wz - cp[2];
             raw_v[k].wx = wx;
             raw_v[k].wy = wy;
@@ -890,6 +969,24 @@ int twd_d3dmesh_draw_camera_multi(
         }
     }
     return 0;
+}
+
+int twd_d3dmesh_draw_camera_multi(
+    twd_gfx_device_t *dev,
+    const twd_d3dmesh_t *mesh,
+    const twd_gfx_texture_t *const *batch_textures,
+    uint32_t batch_texture_count,
+    const float cam_pos[3],
+    float cam_yaw,
+    float cam_pitch,
+    float fov_deg,
+    const float obj_pos[3],
+    const float obj_scale[3],
+    const uint8_t rgba[4]) {
+    return twd_d3dmesh_draw_camera_xform(
+        dev, mesh, batch_textures, batch_texture_count,
+        cam_pos, cam_yaw, cam_pitch, fov_deg,
+        obj_pos, NULL, obj_scale, rgba);
 }
 
 int twd_d3dmesh_draw_camera(
