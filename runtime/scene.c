@@ -109,6 +109,7 @@ static void sc_populate_agent_fields(twd_scene_agent_t *ag) {
             memcpy(ag->rot, att->aux_quat, sizeof(ag->rot));
             ag->has_rot = 1;
         }
+        ag->attach_bone_crc = att->aux_sym;
     }
 
     const twd_prop_entry_t *asc = twd_propset_find(&ag->props, "Render Axis Scale");
@@ -574,6 +575,12 @@ void twd_landb_strip_markup(const char *src, char *dst, size_t cap) {
         } else if (*p == '<') {
             const char *q = strchr(p + 1, '>');
             if (q) {
+                p = q + 1;
+                continue;
+            }
+        } else if (*p == '[') {
+            const char *q = strchr(p + 1, ']');
+            if (q && (size_t)(q - (p + 1)) <= 48u) {
                 p = q + 1;
                 continue;
             }

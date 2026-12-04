@@ -932,6 +932,7 @@ static int propset_read_value(const uint8_t *b, size_t *pos, size_t limit,
         s[cp] = '\0';
         *pos += (size_t)str_blk;
         if (*pos + 8u + 4u > limit) { free(s); return -1; }
+        ent->aux_sym = rd_u64(b + *pos);
         *pos += 8u; /* parent node symbol */
         uint32_t tfm_blk = rd_u32(b + *pos);
         if (tfm_blk < 4u || (size_t)tfm_blk > limit - *pos) { free(s); return -1; }

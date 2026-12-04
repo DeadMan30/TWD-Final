@@ -931,6 +931,7 @@ typedef struct twd_prop_entry {
     } val;
     float aux_vec[3];
     float aux_quat[4];
+    uint64_t aux_sym;
 } twd_prop_entry_t;
 
 typedef struct twd_propset {
@@ -969,6 +970,7 @@ typedef struct twd_scene_agent {
     char ui_text[128];
     twd_propset_t props;
     char parent_name[128];
+    uint64_t attach_bone_crc;
     float scale[3];
 } twd_scene_agent_t;
 

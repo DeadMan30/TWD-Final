@@ -1276,6 +1276,7 @@ static int ensure_hw_tri_pipeline(twd_gfx_device_t *dev) {
         "uniform float u_use_z;\n"
         "out vec2 v_uv;\n"
         "out vec4 v_col;\n"
+        "out float v_z_mode;\n"
         "void main() {\n"
         "    float nx = (a_pos.x / max(u_viewport.x, 1.0)) * 2.0 - 1.0;\n"
         "    float ny = 1.0 - (a_pos.y / max(u_viewport.y, 1.0)) * 2.0;\n"
@@ -1283,19 +1284,22 @@ static int ensure_hw_tri_pipeline(twd_gfx_device_t *dev) {
         "    gl_Position = vec4(nx, ny, nz, 1.0);\n"
         "    v_uv = a_uv;\n"
         "    v_col = a_col;\n"
+        "    v_z_mode = u_use_z;\n"
         "}\n";
     static const char k_es3_fs[] =
         "#version 300 es\n"
         "precision mediump float;\n"
         "in vec2 v_uv;\n"
         "in vec4 v_col;\n"
+        "in float v_z_mode;\n"
         "uniform sampler2D u_tex;\n"
         "uniform float u_use_tex;\n"
         "out vec4 o_frag;\n"
         "void main() {\n"
         "    vec4 c = v_col;\n"
         "    if (u_use_tex > 0.5) c *= texture(u_tex, v_uv);\n"
-        "    if (c.a <= 0.002) discard;\n"
+        "    float cut = (v_z_mode > 0.5 && u_use_tex > 0.5) ? 0.15 : 0.002;\n"
+        "    if (c.a <= cut) discard;\n"
         "    o_frag = c;\n"
         "}\n";
     static const char k_gl120_vs[] =
@@ -1307,6 +1311,7 @@ static int ensure_hw_tri_pipeline(twd_gfx_device_t *dev) {
         "uniform float u_use_z;\n"
         "varying vec2 v_uv;\n"
         "varying vec4 v_col;\n"
+        "varying float v_z_mode;\n"
         "void main() {\n"
         "    float nx = (a_pos.x / max(u_viewport.x, 1.0)) * 2.0 - 1.0;\n"
         "    float ny = 1.0 - (a_pos.y / max(u_viewport.y, 1.0)) * 2.0;\n"
@@ -1314,17 +1319,20 @@ static int ensure_hw_tri_pipeline(twd_gfx_device_t *dev) {
         "    gl_Position = vec4(nx, ny, nz, 1.0);\n"
         "    v_uv = a_uv;\n"
         "    v_col = a_col;\n"
+        "    v_z_mode = u_use_z;\n"
         "}\n";
     static const char k_gl120_fs[] =
         "#version 120\n"
         "varying vec2 v_uv;\n"
         "varying vec4 v_col;\n"
+        "varying float v_z_mode;\n"
         "uniform sampler2D u_tex;\n"
         "uniform float u_use_tex;\n"
         "void main() {\n"
         "    vec4 c = v_col;\n"
         "    if (u_use_tex > 0.5) c *= texture2D(u_tex, v_uv);\n"
-        "    if (c.a <= 0.002) discard;\n"
+        "    float cut = (v_z_mode > 0.5 && u_use_tex > 0.5) ? 0.15 : 0.002;\n"
+        "    if (c.a <= cut) discard;\n"
         "    gl_FragColor = c;\n"
         "}\n";
 

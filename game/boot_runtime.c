@@ -13,8 +13,14 @@
 #include <string.h>
 
 #define TWD_BOOT_MAX_SCENE_ITEMS 256u
+#define TWD_BOOT_MAX_TEX_CACHE   1024u
 #define TWD_BOOT_MAX_MENU_BTNS   8u
 #define TWD_BOOT_MAX_HUD_BTNS    8u
+
+typedef struct twd_boot_tex_cache {
+    uint64_t crc64;
+    twd_gfx_texture_t *tex;
+} twd_boot_tex_cache_t;
 
 typedef struct twd_boot_menu_btn {
     char label[64];
@@ -78,6 +84,11 @@ typedef struct twd_boot_loop_state {
     int has_boot_mesh;
     twd_boot_scene_item_t *scene_items;
     uint32_t scene_item_count;
+    twd_boot_tex_cache_t *tex_cache;
+    uint32_t tex_cache_count;
+    uint32_t scene_load_cursor;
+    int scene_loading_more;
+    char scene_load_name[128];
 #define TWD_MENU_PAGE_MAIN     0
 #define TWD_MENU_PAGE_EPISODES 1
 #define TWD_MENU_PAGE_SETTINGS 2
@@ -1299,6 +1310,8 @@ static void boot_handle_event(twd_boot_loop_state_t *st, const twd_win_event_t *
     }
 }
 
+static void boot_populate_scene_step(twd_boot_loop_state_t *st, uint64_t budget_ns);
+
 static void boot_on_event(void *user, const twd_win_event_t *ev) {
     boot_handle_event((twd_boot_loop_state_t *)user, ev);
 }
@@ -1316,6 +1329,10 @@ static void boot_on_tick(void *user, uint64_t dt_ns) {
     twd_win_event_t ev;
     while (twd_window_poll_event(&ev) != 0) {
         boot_handle_event(st, &ev);
+    }
+
+    if (st->scene_loading_more) {
+        boot_populate_scene_step(st, 40000000ULL);
     }
 
     if (st->hud_hold_dir != 0 && st->stats && boot_is_gameplay_3d(st, st->stats->active_scene)) {
@@ -1406,7 +1423,62 @@ static twd_gfx_texture_t *boot_upload_d3dtx_vfs(twd_gfx_device_t *gfx, const cha
     return tex;
 }
 
+static int boot_cache_find_tex(const twd_boot_loop_state_t *st, uint64_t crc64, twd_gfx_texture_t **out_tex) {
+    if (!st || !st->tex_cache || crc64 == 0ULL) return 0;
+    for (uint32_t i = 0u; i < st->tex_cache_count; ++i) {
+        if (st->tex_cache[i].crc64 == crc64) {
+            if (out_tex) *out_tex = st->tex_cache[i].tex;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static twd_gfx_texture_t *boot_acquire_cached_d3dtx_crc64(
+    twd_boot_loop_state_t *st, twd_gfx_device_t *gfx, uint64_t crc64, uint32_t *out_new_upload) {
+    if (!gfx || crc64 == 0ULL) return NULL;
+    twd_gfx_texture_t *cached = NULL;
+    if (st && boot_cache_find_tex(st, crc64, &cached)) return cached;
+    if (st && st->tex_cache && st->tex_cache_count >= TWD_BOOT_MAX_TEX_CACHE) {
+        return NULL;
+    }
+    size_t mts = 0u;
+    void *mtb = twd_ttarch2_lookup_mounted_crc64_alloc(crc64, &mts);
+    twd_gfx_texture_t *tex = NULL;
+    if (mtb) {
+        tex = (mts > 0u) ? twd_d3dtx_upload_gfx_texture(gfx, mtb, mts, NULL) : NULL;
+        twd_ttarch2_free(mtb);
+        if (tex && out_new_upload) (*out_new_upload)++;
+    }
+    if (st && st->tex_cache && st->tex_cache_count < TWD_BOOT_MAX_TEX_CACHE) {
+        st->tex_cache[st->tex_cache_count].crc64 = crc64;
+        st->tex_cache[st->tex_cache_count].tex = tex;
+        st->tex_cache_count++;
+    }
+    return tex;
+}
+
+static twd_gfx_texture_t *boot_acquire_cached_d3dtx_vfs(
+    twd_boot_loop_state_t *st, twd_gfx_device_t *gfx, const char *name, uint32_t *out_new_upload) {
+    if (!gfx || !name || name[0] == '\0') return NULL;
+    uint64_t ncrc = twd_crc64(0ULL, name);
+    twd_gfx_texture_t *cached = NULL;
+    if (st && boot_cache_find_tex(st, ncrc, &cached)) return cached;
+    if (st && st->tex_cache && st->tex_cache_count >= TWD_BOOT_MAX_TEX_CACHE) {
+        return NULL;
+    }
+    twd_gfx_texture_t *tex = boot_upload_d3dtx_vfs(gfx, name);
+    if (tex && out_new_upload) (*out_new_upload)++;
+    if (st && st->tex_cache && st->tex_cache_count < TWD_BOOT_MAX_TEX_CACHE) {
+        st->tex_cache[st->tex_cache_count].crc64 = ncrc;
+        st->tex_cache[st->tex_cache_count].tex = tex;
+        st->tex_cache_count++;
+    }
+    return tex;
+}
+
 static uint32_t boot_load_mesh_textures(
+    twd_boot_loop_state_t *st,
     twd_gfx_device_t *gfx,
     const twd_d3dmesh_t *mesh,
     const char *agent_or_mesh_name,
@@ -1421,16 +1493,11 @@ static uint32_t boot_load_mesh_textures(
     if (mesh) {
         for (uint32_t ti = 0u; ti < mesh->texture_count && ti < max_texs; ++ti) {
             if (mesh->texture_crcs[ti] == 0ULL) continue;
-            size_t mts = 0u;
-            void *mtb = twd_ttarch2_lookup_mounted_crc64_alloc(mesh->texture_crcs[ti], &mts);
-            if (mtb) {
-                twd_gfx_texture_t *tex = (mts > 0u) ? twd_d3dtx_upload_gfx_texture(gfx, mtb, mts, NULL) : NULL;
-                twd_ttarch2_free(mtb);
-                if (tex) {
-                    out_texs[ti] = tex;
-                    highest = ti + 1u;
-                    uploaded++;
-                }
+            twd_gfx_texture_t *tex = boot_acquire_cached_d3dtx_crc64(
+                st, gfx, mesh->texture_crcs[ti], &uploaded);
+            if (tex) {
+                out_texs[ti] = tex;
+                highest = ti + 1u;
             }
         }
         if (!out_texs[0] && mesh->texture_count > 0u && mesh->textures[0][0] != '\0') {
@@ -1439,8 +1506,8 @@ static uint32_t boot_load_mesh_textures(
             if (tn < 144u) {
                 memcpy(nm, mesh->textures[0], tn + 1u);
                 if (tn < 6u || strcmp(nm + tn - 6u, ".d3dtx") != 0) memcpy(nm + tn, ".d3dtx", 7u);
-                out_texs[0] = boot_upload_d3dtx_vfs(gfx, nm);
-                if (out_texs[0]) { if (highest == 0u) highest = 1u; uploaded++; }
+                out_texs[0] = boot_acquire_cached_d3dtx_vfs(st, gfx, nm, &uploaded);
+                if (out_texs[0] && highest == 0u) highest = 1u;
             }
         }
     }
@@ -1451,8 +1518,8 @@ static uint32_t boot_load_mesh_textures(
         if (al > 0u && al < 144u) {
             memcpy(cand, agent_or_mesh_name, al);
             memcpy(cand + al, ".d3dtx", 7u);
-            out_texs[0] = boot_upload_d3dtx_vfs(gfx, cand);
-            if (out_texs[0]) { if (highest == 0u) highest = 1u; uploaded++; }
+            out_texs[0] = boot_acquire_cached_d3dtx_vfs(st, gfx, cand, &uploaded);
+            if (out_texs[0] && highest == 0u) highest = 1u;
         }
     }
     if (!out_texs[0] && highest > 1u) {
@@ -1467,67 +1534,239 @@ static uint32_t boot_load_mesh_textures(
 static twd_gfx_texture_t *boot_load_mesh_texture(
     twd_gfx_device_t *gfx, const twd_d3dmesh_t *mesh, const char *agent_or_mesh_name) {
     twd_gfx_texture_t *one = NULL;
-    (void)boot_load_mesh_textures(gfx, mesh, agent_or_mesh_name, &one, 1u, NULL);
+    (void)boot_load_mesh_textures(NULL, gfx, mesh, agent_or_mesh_name, &one, 1u, NULL);
     return one;
 }
 
 static void boot_free_scene_items(twd_boot_loop_state_t *st) {
-    if (!st || !st->scene_items) return;
-    for (uint32_t ii = 0u; ii < st->scene_item_count; ++ii) {
-        for (uint32_t ti = 0u; ti < TWD_D3DMESH_MAX_TEXTURES; ++ti) {
-            if (st->scene_items[ii].batch_tex[ti]) {
-                twd_gfx_texture_destroy(st->scene_items[ii].batch_tex[ti]);
+    if (!st) return;
+    if (st->tex_cache) {
+        for (uint32_t ci = 0u; ci < st->tex_cache_count; ++ci) {
+            if (st->tex_cache[ci].tex) {
+                twd_gfx_texture_destroy(st->tex_cache[ci].tex);
             }
         }
-        twd_d3dmesh_gpu_free(&st->scene_items[ii].gpu);
-        twd_d3dmesh_free(&st->scene_items[ii].mesh);
+        st->tex_cache_count = 0u;
     }
-    st->scene_item_count = 0u;
+    if (st->scene_items) {
+        for (uint32_t ii = 0u; ii < st->scene_item_count; ++ii) {
+            if (!st->tex_cache) {
+                for (uint32_t ti = 0u; ti < TWD_D3DMESH_MAX_TEXTURES; ++ti) {
+                    if (st->scene_items[ii].batch_tex[ti]) {
+                        twd_gfx_texture_destroy(st->scene_items[ii].batch_tex[ti]);
+                    }
+                }
+            }
+            twd_d3dmesh_gpu_free(&st->scene_items[ii].gpu);
+            twd_d3dmesh_free(&st->scene_items[ii].mesh);
+        }
+        st->scene_item_count = 0u;
+    }
+    st->scene_loading_more = 0;
+    st->scene_load_cursor = 0u;
+    st->scene_load_name[0] = '\0';
 }
 
 static void boot_populate_menu_buttons(twd_boot_loop_state_t *st, const char *scene_name);
+
+static void boot_sort_scene_items(twd_boot_loop_state_t *st) {
+    if (!st || !st->scene_items) return;
+    for (uint32_t i = 1u; i < st->scene_item_count; ++i) {
+        twd_boot_scene_item_t key = st->scene_items[i];
+        uint32_t j = i;
+        while (j > 0u && st->scene_items[j - 1u].world_pos[2] > key.world_pos[2]) {
+            st->scene_items[j] = st->scene_items[j - 1u];
+            j--;
+        }
+        st->scene_items[j] = key;
+    }
+}
+
+static void boot_add_scene_mesh_bytes(twd_boot_loop_state_t *st, const char *pri_scene,
+                                      const twd_scene_agent_t *ag, const void *mbuf, size_t msz,
+                                      const char *tex_hint, const float wpos[3],
+                                      const float wrot[4], int has_rot) {
+    if (!st || !st->gfx || !st->scene_items || !mbuf || msz == 0u) return;
+    if (st->scene_item_count >= TWD_BOOT_MAX_SCENE_ITEMS) return;
+    twd_boot_scene_item_t *it = &st->scene_items[st->scene_item_count];
+    memset(it, 0, sizeof(*it));
+    if (twd_d3dmesh_parse_memory(mbuf, msz, &it->mesh) == 0 &&
+        twd_d3dmesh_upload_gfx(st->gfx, &it->mesh, &it->gpu) == 0) {
+        uint32_t up_cnt = 0u;
+        it->batch_tex_count = boot_load_mesh_textures(
+            st, st->gfx, &it->mesh, tex_hint ? tex_hint : ag->name,
+            it->batch_tex, TWD_D3DMESH_MAX_TEXTURES, &up_cnt);
+        if (st->stats) st->stats->boot_textures_loaded += up_cnt;
+        boot_copy_trunc(it->agent_name, sizeof(it->agent_name), ag->name);
+        it->world_pos[0] = wpos[0];
+        it->world_pos[1] = wpos[1];
+        it->world_pos[2] = wpos[2];
+        if (has_rot && wrot) {
+            memcpy(it->world_rot, wrot, sizeof(it->world_rot));
+            it->has_rot = 1;
+        } else {
+            it->world_rot[3] = 1.0f;
+        }
+        it->scale[0] = ag->scale[0] > 0.0f ? ag->scale[0] : 1.0f;
+        it->scale[1] = ag->scale[1] > 0.0f ? ag->scale[1] : 1.0f;
+        it->scale[2] = ag->scale[2] > 0.0f ? ag->scale[2] : 1.0f;
+        it->is_bg = (!boot_is_gameplay_3d(st, pri_scene) &&
+                     (strstr(ag->name, "Background") != NULL || wpos[2] <= -8.0f)) ? 1 : 0;
+        it->active = 1;
+        st->scene_item_count++;
+        if (st->stats) st->stats->boot_meshes_loaded++;
+    } else {
+        twd_d3dmesh_free(&it->mesh);
+    }
+}
 
 static void boot_add_scene_mesh_item(twd_boot_loop_state_t *st, const char *pri_scene,
                                      const twd_scene_agent_t *ag, const char *mesh_file,
                                      const char *tex_hint, const float wpos[3],
                                      const float wrot[4], int has_rot) {
-    if (!st || !st->gfx || !st->scene_items || !mesh_file || mesh_file[0] == '\0') return;
-    if (st->scene_item_count >= TWD_BOOT_MAX_SCENE_ITEMS) return;
+    if (!mesh_file || mesh_file[0] == '\0') return;
     size_t msz = 0u;
     void *mbuf = twd_asset_read_alloc(mesh_file, &msz);
-    if (mbuf && msz > 0u) {
-        twd_boot_scene_item_t *it = &st->scene_items[st->scene_item_count];
-        memset(it, 0, sizeof(*it));
-        if (twd_d3dmesh_parse_memory(mbuf, msz, &it->mesh) == 0 &&
-            twd_d3dmesh_upload_gfx(st->gfx, &it->mesh, &it->gpu) == 0) {
-            uint32_t up_cnt = 0u;
-            it->batch_tex_count = boot_load_mesh_textures(
-                st->gfx, &it->mesh, tex_hint ? tex_hint : ag->name,
-                it->batch_tex, TWD_D3DMESH_MAX_TEXTURES, &up_cnt);
-            if (st->stats) st->stats->boot_textures_loaded += up_cnt;
-            boot_copy_trunc(it->agent_name, sizeof(it->agent_name), ag->name);
-            it->world_pos[0] = wpos[0];
-            it->world_pos[1] = wpos[1];
-            it->world_pos[2] = wpos[2];
-            if (has_rot && wrot) {
-                memcpy(it->world_rot, wrot, sizeof(it->world_rot));
-                it->has_rot = 1;
-            } else {
-                it->world_rot[3] = 1.0f;
+    if (mbuf) {
+        boot_add_scene_mesh_bytes(st, pri_scene, ag, mbuf, msz, tex_hint, wpos, wrot, has_rot);
+        twd_asset_free(mbuf);
+    }
+}
+
+static int boot_resolve_propset_mesh(twd_boot_loop_state_t *st, const char *pri,
+                                     const twd_scene_agent_t *ag, const twd_propset_t *ps,
+                                     int depth, const float wpos[3], const float wrot[4], int has_rot) {
+    if (!ps || depth > 4) return 0;
+    const twd_prop_entry_t *rme = twd_propset_find(ps, "Render Mesh");
+    if (rme) {
+        if (rme->kind == TWD_PROP_STR && rme->val.str && rme->val.str[0] != '\0') {
+            boot_add_scene_mesh_item(st, pri, ag, rme->val.str, rme->val.str, wpos, wrot, has_rot);
+            return 1;
+        }
+        if ((rme->kind == TWD_PROP_SYMBOL || rme->kind == TWD_PROP_U64) && rme->val.sym != 0ULL) {
+            size_t msz = 0u;
+            void *mbuf = twd_ttarch2_lookup_mounted_crc64_alloc(rme->val.sym, &msz);
+            if (mbuf && msz > 0u) {
+                boot_add_scene_mesh_bytes(st, pri, ag, mbuf, msz, ag->name, wpos, wrot, has_rot);
+                twd_ttarch2_free(mbuf);
+                return 1;
             }
-            it->scale[0] = ag->scale[0] > 0.0f ? ag->scale[0] : 1.0f;
-            it->scale[1] = ag->scale[1] > 0.0f ? ag->scale[1] : 1.0f;
-            it->scale[2] = ag->scale[2] > 0.0f ? ag->scale[2] : 1.0f;
-            it->is_bg = (!boot_is_gameplay_3d(st, pri_scene) &&
-                         (strstr(ag->name, "Background") != NULL || wpos[2] <= -8.0f)) ? 1 : 0;
-            it->active = 1;
-            st->scene_item_count++;
-            if (st->stats) st->stats->boot_meshes_loaded++;
-        } else {
-            twd_d3dmesh_free(&it->mesh);
+            if (mbuf) twd_ttarch2_free(mbuf);
         }
     }
-    if (mbuf) twd_asset_free(mbuf);
+    if (ps->parent_crcs && ps->parent_count > 0u) {
+        for (uint32_t pi = 0u; pi < ps->parent_count; ++pi) {
+            size_t psz = 0u;
+            void *pbuf = twd_ttarch2_lookup_mounted_crc64_alloc(ps->parent_crcs[pi], &psz);
+            if (pbuf && psz > 0u) {
+                twd_propset_t pps;
+                if (twd_propset_parse_memory(pbuf, psz, &pps) == 0) {
+                    int ok = boot_resolve_propset_mesh(st, pri, ag, &pps, depth + 1, wpos, wrot, has_rot);
+                    twd_propset_free(&pps);
+                    if (ok) {
+                        twd_ttarch2_free(pbuf);
+                        return 1;
+                    }
+                }
+            }
+            if (pbuf) twd_ttarch2_free(pbuf);
+        }
+    }
+    return 0;
+}
+
+static void boot_populate_scene_step(twd_boot_loop_state_t *st, uint64_t budget_ns) {
+    if (!st || !st->scenes || !st->gfx || !st->scene_items) return;
+    const char *pri = twd_scene_mgr_primary_name(st->scenes);
+    if (!pri || (st->scene_load_name[0] != '\0' && strcmp(pri, st->scene_load_name) != 0)) {
+        st->scene_loading_more = 0;
+        return;
+    }
+    twd_scene_t *psc = twd_scene_mgr_find(st->scenes, pri);
+    if (!psc) {
+        st->scene_loading_more = 0;
+        return;
+    }
+
+    int is_3d = boot_is_gameplay_3d(st, pri);
+    const uint64_t k_clem_prop_crc = twd_crc64(0ULL, "sk62_clementine400.prop");
+    uint64_t start_ns = twd_time_now_ns();
+    uint32_t loaded_step = 0u;
+    for (; st->scene_load_cursor < psc->agent_count && st->scene_item_count < TWD_BOOT_MAX_SCENE_ITEMS;
+         ++st->scene_load_cursor) {
+        const twd_scene_agent_t *ag = &psc->agents[st->scene_load_cursor];
+        int eff_vis = 1;
+        float wpos[3], wrot[4];
+        int has_rot = 0;
+        boot_agent_world_transform(psc, ag, &eff_vis, wpos, wrot, &has_rot);
+        if (!eff_vis) continue;
+        if (!is_3d) {
+            if (strcmp(pri, "ui_menuMain.scene") == 0 && strcmp(ag->name, "ui_diorama_frame") == 0) {
+                continue;
+            }
+            int ui_hidden = 0;
+            const twd_scene_agent_t *cur = ag;
+            for (int depth = 0; depth < 8 && cur; ++depth) {
+                const twd_prop_entry_t *rh = twd_propset_find_crc(&cur->props, 0x2aa2de83fb51649cULL);
+                if (rh && rh->kind == TWD_PROP_BOOL && rh->val.b != 0) {
+                    ui_hidden = 1;
+                    break;
+                }
+                if (cur->parent_name[0] == '\0') break;
+                cur = twd_scene_find_agent(psc, cur->parent_name);
+            }
+            if (ui_hidden) continue;
+        }
+
+        if (ag->render_mesh[0] != '\0') {
+            boot_add_scene_mesh_item(st, pri, ag, ag->render_mesh, ag->name, wpos, wrot, has_rot);
+            loaded_step++;
+        } else {
+            /* Compound character / prop-backed agents (e.g. Clementine -> sk62_clementine400_*.d3dmesh) */
+            int is_clem = (strcmp(ag->name, "Clementine") == 0);
+            if (!is_clem && ag->props.parent_crcs) {
+                for (uint32_t pi = 0u; pi < ag->props.parent_count; ++pi) {
+                    if (ag->props.parent_crcs[pi] == k_clem_prop_crc) {
+                        is_clem = 1;
+                        break;
+                    }
+                }
+            }
+            if (is_clem) {
+                static const char *const k_clem_parts[7] = {
+                    "sk62_clementine400_head.d3dmesh",
+                    "sk62_clementine400_eyesMouth.d3dmesh",
+                    "sk62_clementine400_hairCap.d3dmesh",
+                    "sk62_clementine400_bodyUpperB.d3dmesh",
+                    "sk62_clementine400_bodyUpperBBackpack.d3dmesh",
+                    "sk62_clementine400_bodyLowerB.d3dmesh",
+                    "sk62_clementine400_hands.d3dmesh"
+                };
+                for (size_t cp = 0u; cp < sizeof(k_clem_parts) / sizeof(k_clem_parts[0]); ++cp) {
+                    boot_add_scene_mesh_item(st, pri, ag, k_clem_parts[cp], k_clem_parts[cp],
+                                             wpos, wrot, has_rot);
+                }
+                loaded_step++;
+            } else if (boot_resolve_propset_mesh(st, pri, ag, &ag->props, 0, wpos, wrot, has_rot)) {
+                loaded_step++;
+            }
+        }
+
+        if (is_3d && budget_ns > 0ULL && loaded_step >= 1u &&
+            (twd_time_now_ns() - start_ns) >= budget_ns) {
+            st->scene_load_cursor++;
+            st->scene_loading_more = 1;
+            boot_sort_scene_items(st);
+            return;
+        }
+    }
+
+    st->scene_loading_more = 0;
+    boot_sort_scene_items(st);
+#ifdef __ANDROID__
+    twd_log("TWD-Final", "Scene ready: '%s' items=%u tex_cache=%u refs=%u agents=%u",
+            pri, st->scene_item_count, st->tex_cache_count, psc->ref_scene_count, psc->agent_count);
+#endif
 }
 
 static void boot_populate_scene_items(twd_boot_loop_state_t *st) {
@@ -1553,89 +1792,10 @@ static void boot_populate_scene_items(twd_boot_loop_state_t *st) {
     }
 
     if (!st->gfx || !st->scene_items) return;
-    const uint64_t k_clem_prop_crc = twd_crc64(0ULL, "sk62_clementine400.prop");
-    for (uint32_t ai = 0u; ai < psc->agent_count && st->scene_item_count < TWD_BOOT_MAX_SCENE_ITEMS; ++ai) {
-        const twd_scene_agent_t *ag = &psc->agents[ai];
-        int eff_vis = 1;
-        float wpos[3], wrot[4];
-        int has_rot = 0;
-        boot_agent_world_transform(psc, ag, &eff_vis, wpos, wrot, &has_rot);
-        if (!eff_vis) continue;
-        if (!boot_is_gameplay_3d(st, pri)) {
-            int ui_hidden = 0;
-            const twd_scene_agent_t *cur = ag;
-            for (int depth = 0; depth < 8 && cur; ++depth) {
-                const twd_prop_entry_t *rh = twd_propset_find_crc(&cur->props, 0x2aa2de83fb51649cULL);
-                if (rh && rh->kind == TWD_PROP_BOOL && rh->val.b != 0) {
-                    ui_hidden = 1;
-                    break;
-                }
-                if (cur->parent_name[0] == '\0') break;
-                cur = twd_scene_find_agent(psc, cur->parent_name);
-            }
-            if (ui_hidden) continue;
-        }
-
-        if (ag->render_mesh[0] != '\0') {
-            boot_add_scene_mesh_item(st, pri, ag, ag->render_mesh, ag->name, wpos, wrot, has_rot);
-            continue;
-        }
-        /* Compound character / prop-backed agents (e.g. Clementine -> sk62_clementine400_*.d3dmesh) */
-        int is_clem = (strcmp(ag->name, "Clementine") == 0);
-        if (!is_clem && ag->props.parent_crcs) {
-            for (uint32_t pi = 0u; pi < ag->props.parent_count; ++pi) {
-                if (ag->props.parent_crcs[pi] == k_clem_prop_crc) {
-                    is_clem = 1;
-                    break;
-                }
-            }
-        }
-        if (is_clem) {
-            static const char *const k_clem_parts[7] = {
-                "sk62_clementine400_head.d3dmesh",
-                "sk62_clementine400_eyesMouth.d3dmesh",
-                "sk62_clementine400_hairCap.d3dmesh",
-                "sk62_clementine400_bodyUpperB.d3dmesh",
-                "sk62_clementine400_bodyUpperBBackpack.d3dmesh",
-                "sk62_clementine400_bodyLowerB.d3dmesh",
-                "sk62_clementine400_hands.d3dmesh"
-            };
-            for (size_t cp = 0u; cp < sizeof(k_clem_parts) / sizeof(k_clem_parts[0]); ++cp) {
-                boot_add_scene_mesh_item(st, pri, ag, k_clem_parts[cp], k_clem_parts[cp],
-                                         wpos, wrot, has_rot);
-            }
-            continue;
-        }
-        if (ag->props.parent_crcs && ag->props.parent_count > 0u) {
-            for (uint32_t pi = 0u; pi < ag->props.parent_count; ++pi) {
-                size_t psz = 0u;
-                void *pbuf = twd_ttarch2_lookup_mounted_crc64_alloc(ag->props.parent_crcs[pi], &psz);
-                if (pbuf && psz > 0u) {
-                    twd_propset_t pps;
-                    if (twd_propset_parse_memory(pbuf, psz, &pps) == 0) {
-                        const char *rm = twd_propset_get_str(&pps, "Render Mesh", NULL);
-                        if (rm && rm[0] != '\0') {
-                            boot_add_scene_mesh_item(st, pri, ag, rm, rm, wpos, wrot, has_rot);
-                            twd_propset_free(&pps);
-                            twd_ttarch2_free(pbuf);
-                            break;
-                        }
-                        twd_propset_free(&pps);
-                    }
-                }
-                if (pbuf) twd_ttarch2_free(pbuf);
-            }
-        }
-    }
-    for (uint32_t i = 1u; i < st->scene_item_count; ++i) {
-        twd_boot_scene_item_t key = st->scene_items[i];
-        uint32_t j = i;
-        while (j > 0u && st->scene_items[j - 1u].world_pos[2] > key.world_pos[2]) {
-            st->scene_items[j] = st->scene_items[j - 1u];
-            j--;
-        }
-        st->scene_items[j] = key;
-    }
+    st->scene_load_cursor = 0u;
+    st->scene_loading_more = 0;
+    boot_copy_trunc(st->scene_load_name, sizeof(st->scene_load_name), pri);
+    boot_populate_scene_step(st, boot_is_gameplay_3d(st, pri) ? 40000000ULL : 0ULL);
 }
 
 static void boot_layout_menu_buttons(twd_boot_loop_state_t *st) {
@@ -2120,11 +2280,20 @@ static void boot_start_gameplay_scene(twd_boot_loop_state_t *st, const char *sce
 
 static void boot_switch_to_scene(twd_boot_loop_state_t *st, const char *scene_name) {
     if (!st || !st->scenes || !scene_name || scene_name[0] == '\0') return;
+#ifdef __ANDROID__
+    uint64_t t0_ns = twd_time_now_ns();
+#endif
     if (strcmp(scene_name, "ui_menuMain.scene") == 0) {
         boot_exec_menu_main(st);
     }
     if (twd_scene_mgr_open(st->scenes, scene_name) != 0) return;
+#ifdef __ANDROID__
+    uint64_t t1_ns = twd_time_now_ns();
+#endif
     boot_populate_scene_items(st);
+#ifdef __ANDROID__
+    uint64_t t2_ns = twd_time_now_ns();
+#endif
     if (boot_is_gameplay_3d(st, scene_name)) {
         boot_start_gameplay_scene(st, scene_name);
     } else {
@@ -2144,6 +2313,14 @@ static void boot_switch_to_scene(twd_boot_loop_state_t *st, const char *scene_na
         st->dlg_line[0] = '\0';
         st->dlg_choices_open = 0;
     }
+#ifdef __ANDROID__
+    uint64_t t3_ns = twd_time_now_ns();
+    twd_log("TWD-Final", "SceneTiming '%s': open=%llums pop=%llums game=%llums",
+            scene_name,
+            (unsigned long long)((t1_ns - t0_ns) / 1000000ULL),
+            (unsigned long long)((t2_ns - t1_ns) / 1000000ULL),
+            (unsigned long long)((t3_ns - t2_ns) / 1000000ULL));
+#endif
     if (st->stats) {
         st->stats->boot_scenes_active = twd_scene_mgr_scene_count(st->scenes);
         st->stats->boot_scene_agents = twd_scene_mgr_total_agent_count(st->scenes);
@@ -2227,6 +2404,9 @@ static void boot_on_render(void *user, twd_gfx_device_t *gfx) {
                                    strcmp(st->selected_agent, it->agent_name) == 0)
                 ? k_sel_tint : k_ui_tint;
             if (is_3d) {
+                if (strncmp(it->agent_name, "fx_", 3u) == 0 && it->batch_tex_count == 0u) {
+                    continue;
+                }
                 (void)twd_d3dmesh_draw_camera_xform(
                     gfx, &it->mesh, (const twd_gfx_texture_t *const *)it->batch_tex,
                     it->batch_tex_count, cpos, cyaw, cpitch, 55.0f,
@@ -2300,14 +2480,34 @@ static void boot_on_render(void *user, twd_gfx_device_t *gfx) {
 #else
             const char *hint_txt = "WASD: Move  Q/E: Orbit  Drag/Click: Look/Inspect  Space: Next Line  Backspace: Menu";
 #endif
-            (void)twd_font_draw_text(gfx, hdr_font, pad, pad + 26.0f * uis, 0.82f * uis, k_muted, hint_txt);
-            if (st->selected_agent[0] != '\0') {
+            float hint_sc = hdr_scale * 0.72f;
+            float sel_sc = hdr_scale * 0.80f;
+            float hint_y = pad + 32.0f * uis;
+            float sel_y = pad + 64.0f * uis;
+            int has_row3 = (st->scene_loading_more || st->selected_agent[0] != '\0');
+            {
+                float box_w = twd_font_measure_text(hdr_font, hint_sc, hint_txt) + 20.0f * uis;
+                float min_w = twd_font_measure_text(hdr_font, hdr_scale, label) + 24.0f * uis;
+                if (min_w > box_w) box_w = min_w;
+                int32_t box_x = (int32_t)(pad - 8.0f * uis);
+                int32_t box_y = (int32_t)(pad - 6.0f * uis);
+                int32_t box_h = (int32_t)((has_row3 ? 98.0f : 64.0f) * uis);
+                if (box_x < 0) box_x = 0;
+                if (box_y < 0) box_y = 0;
+                (void)twd_gfx_draw_rect(gfx, box_x, box_y, (int32_t)box_w, box_h, k_hud_bg);
+            }
+            (void)twd_font_draw_text(gfx, hdr_font, pad, pad, hdr_scale, k_white, label);
+            (void)twd_font_draw_text(gfx, hdr_font, pad, hint_y, hint_sc, k_muted, hint_txt);
+            if (st->scene_loading_more) {
+                (void)twd_font_draw_text(gfx, hdr_font, pad, sel_y, sel_sc, k_accent,
+                                         "Loading scene meshes...");
+            } else if (st->selected_agent[0] != '\0') {
                 char sel_buf[96];
                 static const char k_spfx[] = "Selected: ";
                 size_t sp = sizeof(k_spfx) - 1u;
                 memcpy(sel_buf, k_spfx, sp);
                 boot_copy_trunc(sel_buf + sp, sizeof(sel_buf) - sp, st->selected_agent);
-                (void)twd_font_draw_text(gfx, hdr_font, pad, pad + 50.0f * uis, 0.88f * uis, k_accent, sel_buf);
+                (void)twd_font_draw_text(gfx, hdr_font, pad, sel_y, sel_sc, k_accent, sel_buf);
             }
             {
                 twd_boot_menu_btn_t hud_btns[TWD_BOOT_MAX_HUD_BTNS];
@@ -2631,6 +2831,7 @@ int twd_game_boot_run(const twd_boot_config_t *cfg, twd_boot_stats_t *out_stats)
     twd_boot_loop_state_t st;
     memset(&st, 0, sizeof(st));
     st.scene_items = (twd_boot_scene_item_t *)calloc(TWD_BOOT_MAX_SCENE_ITEMS, sizeof(*st.scene_items));
+    st.tex_cache = (twd_boot_tex_cache_t *)calloc(TWD_BOOT_MAX_TEX_CACHE, sizeof(*st.tex_cache));
     st.stats = &local_stats;
     st.scenes = twd_scene_mgr_create();
     st.save_mgr = twd_save_mgr_create(def_cfg.save_dir);
@@ -2915,6 +3116,8 @@ int twd_game_boot_run(const twd_boot_config_t *cfg, twd_boot_stats_t *out_stats)
     boot_free_scene_items(&st);
     free(st.scene_items);
     st.scene_items = NULL;
+    free(st.tex_cache);
+    st.tex_cache = NULL;
     if (st.has_boot_mesh) {
         twd_d3dmesh_gpu_free(&st.boot_mesh_gpu);
         twd_d3dmesh_free(&st.boot_mesh);
