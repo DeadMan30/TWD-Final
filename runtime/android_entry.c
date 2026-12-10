@@ -16,6 +16,7 @@ uint64_t twd_android_run_frame_loop(
     uint64_t frames = 0ULL;
     for (;;) {
         pump_android_input();
+        twd_window_pump_events(win);
         twd_win_event_t ev;
         while (twd_window_poll_event(&ev) > 0) {
             if (ev.kind == TWD_EVT_CLOSE) {

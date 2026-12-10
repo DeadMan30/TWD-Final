@@ -1,0 +1,3 @@
+# Audited exceptions for tools/honest.py
+# Format: <repo-relative-path> <reason>  # <why this construct is genuine/required>
+# Only a human reviewer should add lines here; decompiled sources never excuse themselves.

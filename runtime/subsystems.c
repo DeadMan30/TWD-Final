@@ -252,7 +252,7 @@ void twd_com_free(void *ptr) {
     twd_heap_free(ptr);
 }
 
-#define TWD_KV_MAX 32u
+#define TWD_KV_MAX 256u
 
 typedef struct kv_entry {
     int used;

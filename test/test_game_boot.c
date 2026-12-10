@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "twd_game.h"
 
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static void wr_u16(uint8_t *p, uint16_t v) {
@@ -712,6 +714,339 @@ int main(void) {
                 twd_kv_get("scene", "last_choice", chc, sizeof(chc)) <= 0 || strcmp(chc, "Help AJ") != 0) {
                 return 40;
             }
+        }
+    }
+
+    /* 5. End-to-end skeletal .skl + .anm + .chore + skinned .d3dmesh + trainStation.lua + mesh vis */
+    {
+        static const char sk_lua[] =
+            "SceneOpen(\"adv_trainStation.scene\")\n";
+        static const char ts_lua[] =
+            "function TrainStation()\n"
+            "  CameraActivate(\"CamMain\")\n"
+            "  Game_SetSceneDialogNode(\"adv_trainStation\", \"cs_enterStation\")\n"
+            "  AgentSetProperty(\"hero\", \"Visible\", true)\n"
+            "  AgentSetProperty(\"hero\", kGameSelectable, true)\n"
+            "end\n";
+        uint8_t sc_sk[512];
+        memset(sc_sk, 0, sizeof(sc_sk));
+        size_t so_sc = 0u;
+        memcpy(sc_sk + so_sc, "6VSM", 4u); so_sc += 4u;
+        size_t sc_def = so_sc; so_sc += 4u;
+        so_sc += 8u;
+        wr_u32(sc_sk + so_sc, 0u); so_sc += 4u;
+        size_t sc_st = so_sc;
+        sc_sk[so_sc++] = 0u;
+        wr_u32(sc_sk + so_sc, 8u + 22u); so_sc += 4u;
+        wr_u32(sc_sk + so_sc, 22u); so_sc += 4u;
+        memcpy(sc_sk + so_sc, "adv_trainStation.scene", 22u); so_sc += 22u;
+        wr_u32(sc_sk + so_sc, 8u); so_sc += 8u;
+        size_t sk_al_off = so_sc; so_sc += 4u;
+        wr_u32(sc_sk + so_sc, 3u); so_sc += 4u; /* 3 agents: CamMain + hero + hero_hidden */
+        /* Agent 0: CamMain */
+        wr_u32(sc_sk + so_sc, 15u); so_sc += 4u;
+        wr_u32(sc_sk + so_sc, 7u); so_sc += 4u;
+        memcpy(sc_sk + so_sc, "CamMain", 7u); so_sc += 7u;
+        wr_u32(sc_sk + so_sc, 2u); so_sc += 4u;
+        wr_u32(sc_sk + so_sc, 0u); so_sc += 4u;
+        wr_u32(sc_sk + so_sc, 8u); so_sc += 4u;
+        so_sc += 8u;
+        /* Agent 1: hero (auto-resolves hero.d3dmesh -> hero.skl) */
+        wr_u32(sc_sk + so_sc, 12u); so_sc += 4u;
+        wr_u32(sc_sk + so_sc, 4u); so_sc += 4u;
+        memcpy(sc_sk + so_sc, "hero", 4u); so_sc += 4u;
+        wr_u32(sc_sk + so_sc, 2u); so_sc += 4u;
+        wr_u32(sc_sk + so_sc, 0u); so_sc += 4u;
+        wr_u32(sc_sk + so_sc, 8u); so_sc += 4u;
+        so_sc += 8u;
+        /* Agent 2: hero_hidden (Render Mesh = hero.d3dmesh, "Mesh hero - Visible" = false) */
+        wr_u32(sc_sk + so_sc, 19u); so_sc += 4u;
+        wr_u32(sc_sk + so_sc, 11u); so_sc += 4u;
+        memcpy(sc_sk + so_sc, "hero_hidden", 11u); so_sc += 11u;
+        wr_u32(sc_sk + so_sc, 2u); so_sc += 4u;
+        wr_u32(sc_sk + so_sc, 0u); so_sc += 4u;
+        size_t h2_bsz_off = so_sc; so_sc += 4u;
+        size_t h2_st = so_sc;
+        wr_u32(sc_sk + so_sc, 0u); so_sc += 4u;
+        wr_u32(sc_sk + so_sc, 2u); so_sc += 4u; /* 2 groups: bool + string */
+        /* group 0: bool "Mesh hero - Visible" = 0 */
+        wr_u64(sc_sk + so_sc, 0x9004c5587575d6c0ULL); so_sc += 8u;
+        wr_u32(sc_sk + so_sc, 1u); so_sc += 4u;
+        wr_u64(sc_sk + so_sc, twd_crc64(0ULL, "Mesh hero - Visible")); so_sc += 8u;
+        sc_sk[so_sc++] = 0u;
+        /* group 1: string "Render Mesh" = "hero.d3dmesh" */
+        wr_u64(sc_sk + so_sc, 0xcd9c6e605f5af4b4ULL); so_sc += 8u;
+        wr_u32(sc_sk + so_sc, 1u); so_sc += 4u;
+        wr_u64(sc_sk + so_sc, twd_crc64(0ULL, "Render Mesh")); so_sc += 8u;
+        wr_u32(sc_sk + so_sc, 12u); so_sc += 4u;
+        memcpy(sc_sk + so_sc, "hero.d3dmesh", 12u); so_sc += 12u;
+        wr_u32(sc_sk + h2_bsz_off, (uint32_t)(so_sc - h2_st) + 4u);
+        wr_u32(sc_sk + sk_al_off, (uint32_t)(so_sc - sk_al_off));
+        wr_u32(sc_sk + sc_def, (uint32_t)(so_sc - sc_st));
+
+        uint64_t crc_root = twd_crc64(0ULL, "root");
+        uint64_t crc_anm = twd_crc64(0ULL, "hero_anim.anm");
+        float fone = 1.0f;
+
+        /* Hero.skl: 1 bone ("root") */
+        uint8_t skl_b[256];
+        memset(skl_b, 0, sizeof(skl_b));
+        size_t sko = 0u;
+        memcpy(skl_b + sko, "6VSM", 4u); sko += 4u;
+        size_t sk_def = sko; sko += 4u;
+        sko += 8u;
+        wr_u32(skl_b + sko, 0u); sko += 4u;
+        size_t sk_st = sko;
+        wr_u32(skl_b + sko, 100u); sko += 4u;
+        wr_u32(skl_b + sko, 1u); sko += 4u;
+        wr_u64(skl_b + sko, crc_root); sko += 8u;
+        wr_u64(skl_b + sko, 0ULL); sko += 8u;
+        wr_u32(skl_b + sko, 0xffffffffu); sko += 4u;
+        wr_u64(skl_b + sko, 0ULL); sko += 8u;
+        wr_u32(skl_b + sko, 0xffffffffu); sko += 4u;
+        sko += 12u;
+        memcpy(skl_b + sko + 12u, &fone, 4u); sko += 16u;
+        wr_u32(skl_b + sko, 32u); sko += 4u;
+        memcpy(skl_b + sko + 12u, &fone, 4u); sko += 28u;
+        for (int k = 0; k < 9; ++k) { memcpy(skl_b + sko, &fone, 4u); sko += 4u; }
+        wr_u32(skl_b + sko, 4u); sko += 4u;
+        wr_u32(skl_b + sko, 4u); sko += 4u;
+        wr_u32(skl_b + sko, 0u); sko += 4u;
+        wr_u32(skl_b + sk_def, (uint32_t)(sko - sk_st));
+
+        /* hero_anim.anm */
+        uint8_t anm_b[256];
+        memset(anm_b, 0, sizeof(anm_b));
+        size_t ao = 0u;
+        memcpy(anm_b + ao, "6VSM", 4u); ao += 4u;
+        size_t a_def = ao; ao += 4u;
+        ao += 8u;
+        wr_u32(anm_b + ao, 0u); ao += 4u;
+        size_t a_st = ao;
+        wr_u32(anm_b + ao + 0x00u, 5u);
+        wr_u64(anm_b + ao + 0x08u, crc_anm);
+        memcpy(anm_b + ao + 0x10u, &fone, 4u);
+        wr_u32(anm_b + ao + 0x1du, 1u);
+        ao += 0x21u;
+        wr_u32(anm_b + ao + 4u, 2u);
+        wr_u64(anm_b + ao + 20u, 0x5d3e9fc6fa9369bfULL);
+        size_t a_sub = ao + 32u;
+        ao += 0x24u;
+        size_t a_pay = ao;
+        memcpy(anm_b + ao + 0x48u, &fone, 4u);
+        wr_u32(anm_b + ao + 0x4cu, 1u);
+        wr_u32(anm_b + ao + 0x50u, 32u);
+        ao += 0x60u;
+        uint32_t ix = 524288u, iy = 4194303u, iz = 2097152u;
+        uint32_t w0 = (ix & 0x3ffu) | ((iy & 0x7ffu) << 10u) | ((iz & 0x7ffu) << 21u);
+        uint32_t w1 = ((ix >> 10u) & 0x3ffu) | (((iy >> 11u) & 0x7ffu) << 10u) | (((iz >> 11u) & 0x7ffu) << 21u);
+        for (int s = 0; s < 4; ++s) {
+            wr_u32(anm_b + ao + (size_t)s * 4u, w0);
+            wr_u32(anm_b + ao + 16u + (size_t)s * 4u, w1);
+        }
+        ao += 32u;
+        wr_u64(anm_b + ao, crc_root); ao += 8u;
+        wr_u32(anm_b + ao, (0x4000u << 16u) | 0u); ao += 4u;
+        wr_u32(anm_b + ao, (0x4000u << 16u) | 65535u); ao += 4u;
+        wr_u32(anm_b + a_sub, (uint32_t)(ao - a_pay));
+        wr_u32(anm_b + a_def, (uint32_t)(ao - a_st));
+
+        /* env_trainStation_act1_cs_enterStation_1.chore */
+        uint8_t ch_b[256];
+        memset(ch_b, 0, sizeof(ch_b));
+        size_t co = 0u;
+        memcpy(ch_b + co, "6VSM", 4u); co += 4u;
+        size_t ch_def = co; co += 4u;
+        co += 8u;
+        wr_u32(ch_b + co, 0u); co += 4u;
+        size_t ch_st = co;
+        wr_u32(ch_b + co, 53u); wr_u32(ch_b + co + 4u, 45u);
+        memcpy(ch_b + co + 8u, "env_trainStation_act1_cs_enterStation_1.chore", 45u);
+        co += 53u;
+        float ch_len = 2.0f, r_len = 1.0f, b_st = 0.0f, b_en = 2.0f;
+        co += 4u;
+        memcpy(ch_b + co, &ch_len, 4u); co += 4u;
+        wr_u32(ch_b + co, 1u); co += 4u;
+        wr_u32(ch_b + co, 1u); co += 4u;
+        wr_u32(ch_b + co + 0u, 2u);
+        wr_u64(ch_b + co + 4u, crc_anm);
+        memcpy(ch_b + co + 12u, &r_len, 4u);
+        wr_u32(ch_b + co + 16u, 10u);
+        wr_u32(ch_b + co + 24u, 8u);
+        wr_u32(ch_b + co + 32u, 0x14u);
+        wr_u64(ch_b + co + 36u, crc_anm);
+        wr_u64(ch_b + co + 44u, 0x774cfa08ca715d06ULL);
+        co += 52u;
+        wr_u32(ch_b + co + 0u, 21u);
+        wr_u32(ch_b + co + 4u, 1u);
+        memcpy(ch_b + co + 8u, &b_st, 4u);
+        memcpy(ch_b + co + 12u, &b_en, 4u);
+        co += 16u;
+        wr_u32(ch_b + co + 0u, 12u);
+        wr_u32(ch_b + co + 4u, 4u);
+        memcpy(ch_b + co + 8u, "hero", 4u);
+        wr_u32(ch_b + co + 16u, 12u);
+        wr_u32(ch_b + co + 20u, 1u);
+        wr_u32(ch_b + co + 24u, 0u);
+        co += 28u;
+        wr_u32(ch_b + ch_def, (uint32_t)(co - ch_st));
+
+        /* hero.d3dmesh */
+        uint8_t hm_b[768];
+        memset(hm_b, 0, sizeof(hm_b));
+        size_t hmo = 0u;
+        memcpy(hm_b + hmo, "6VSM", 4u); hmo += 4u;
+        size_t m_def = hmo; hmo += 4u;
+        hmo += 4u;
+        size_t m_async = hmo; hmo += 4u;
+        wr_u32(hm_b + hmo, 0u); hmo += 4u;
+        size_t m_st = hmo;
+        wr_u32(hm_b + hmo, 20u); wr_u32(hm_b + hmo + 4u, 12u);
+        memcpy(hm_b + hmo + 8u, "hero.d3dmesh", 12u); hmo += 20u;
+        wr_u32(hm_b + hmo, 55u); hmo += 4u;
+        hmo += 1u;
+        memcpy(hm_b + hmo, &fone, 4u); hmo += 4u;
+        hmo += 4u + 8u + 4u + 1u;
+        size_t m_md = hmo; hmo += 4u;
+        size_t m_md_st = hmo;
+        size_t m_lod = hmo; hmo += 4u;
+        size_t m_lod_st = hmo;
+        wr_u32(hm_b + hmo, 1u); hmo += 4u;
+        wr_u32(hm_b + hmo, 8u); hmo += 8u;
+        wr_u32(hm_b + hmo, 8u); hmo += 8u;
+        hmo += 4u + 24u + 16u + 4u;
+        memcpy(hm_b + hmo + 0u, &fone, 4u);
+        memcpy(hm_b + hmo + 4u, &fone, 4u);
+        memcpy(hm_b + hmo + 8u, &fone, 4u);
+        hmo += 12u + 12u + 12u + 8u;
+        wr_u32(hm_b + hmo, 3u); hmo += 8u;
+        wr_u32(hm_b + m_lod, (uint32_t)(hmo - m_lod_st) + 4u);
+        for (int ci = 0; ci < 6; ++ci) {
+            if (ci == 3) {
+                wr_u32(hm_b + hmo, 4u + 4u + 56u);
+                wr_u32(hm_b + hmo + 4u, 1u);
+                wr_u64(hm_b + hmo + 8u, crc_root);
+                hmo += 4u + 4u + 56u;
+            } else {
+                wr_u32(hm_b + hmo, 8u);
+                hmo += 8u;
+            }
+        }
+        hmo += 4u;
+        wr_u32(hm_b + hmo + 4u, 16u); wr_u32(hm_b + hmo + 8u, 2u);
+        wr_u32(hm_b + hmo + 12u, 3u); wr_u32(hm_b + hmo + 16u, 2u); hmo += 20u;
+        wr_u32(hm_b + hmo + 4u, 0u); wr_u32(hm_b + hmo + 8u, 41u);
+        wr_u32(hm_b + hmo + 12u, 3u); wr_u32(hm_b + hmo + 16u, 12u); hmo += 20u;
+        wr_u32(hm_b + hmo + 4u, 41u); wr_u32(hm_b + hmo + 8u, 9u);
+        wr_u32(hm_b + hmo + 12u, 3u); wr_u32(hm_b + hmo + 16u, 4u); hmo += 20u;
+        wr_u32(hm_b + hmo + 4u, 32u); wr_u32(hm_b + hmo + 8u, 9u);
+        wr_u32(hm_b + hmo + 12u, 3u); wr_u32(hm_b + hmo + 16u, 4u); hmo += 20u;
+        wr_u32(hm_b + m_md, (uint32_t)(hmo - m_md_st) + 4u);
+        wr_u32(hm_b + m_def, (uint32_t)(hmo - m_st));
+        wr_u32(hm_b + m_async, 66u);
+        hm_b[hmo + 2u] = 1u; hm_b[hmo + 4u] = 2u; hmo += 6u;
+        float tri_h[9] = {-0.8f, -0.5f, 0.0f,  0.8f, -0.5f, 0.0f,  0.0f, 1.0f, 0.0f};
+        memcpy(hm_b + hmo, tri_h, sizeof(tri_h)); hmo += 36u;
+        hmo += 24u;
+
+        static const char sk_names[] =
+            "Boot.lua\0"
+            "adv_trainStation.scene\0"
+            "hero.skl\0"
+            "hero_anim.anm\0"
+            "env_trainStation_act1_cs_enterStation_1.chore\0"
+            "hero.d3dmesh\0"
+            "trainStation.lua\0";
+        static const char *const sk_list[7] = {
+            "Boot.lua", "adv_trainStation.scene", "hero.skl", "hero_anim.anm",
+            "env_trainStation_act1_cs_enterStation_1.chore", "hero.d3dmesh", "trainStation.lua"
+        };
+        const void *sk_data[7];
+        sk_data[0] = sk_lua;
+        sk_data[1] = sc_sk;
+        sk_data[2] = skl_b;
+        sk_data[3] = anm_b;
+        sk_data[4] = ch_b;
+        sk_data[5] = hm_b;
+        sk_data[6] = ts_lua;
+        size_t sk_lens[7];
+        sk_lens[0] = sizeof(sk_lua) - 1u;
+        sk_lens[1] = so_sc;
+        sk_lens[2] = sko;
+        sk_lens[3] = ao;
+        sk_lens[4] = co;
+        sk_lens[5] = hmo;
+        sk_lens[6] = sizeof(ts_lua) - 1u;
+        static const uint16_t sk_noffs[7] = { 0u, 9u, 32u, 41u, 55u, 101u, 114u };
+        size_t s_ent = 7u, s_nbytes = sizeof(sk_names) - 1u;
+        size_t s_base = 12u + s_ent * 28u + s_nbytes;
+        size_t s_pay = s_base;
+        for (size_t si = 0u; si < s_ent; ++si) s_pay += sk_lens[si];
+        uint8_t *spkg = (uint8_t *)calloc(1u, 12u + s_pay);
+        if (!spkg) return 41;
+        memcpy(spkg, "NCTT", 4u);
+        wr_u64(spkg + 4u, (uint64_t)s_pay);
+        uint8_t *stoc = spkg + 12u;
+        wr_u32(stoc + 0u, TWD_TTARCH2_TOC_TTA4);
+        wr_u32(stoc + 4u, (uint32_t)s_nbytes);
+        wr_u32(stoc + 8u, (uint32_t)s_ent);
+        uint64_t s_off = 0ULL;
+        for (size_t si = 0u; si < s_ent; ++si) {
+            wr_u64(stoc + 12u + si * 28u + 0u, twd_crc64(0ULL, sk_list[si]));
+            wr_u64(stoc + 12u + si * 28u + 8u, s_off);
+            wr_u32(stoc + 12u + si * 28u + 16u, (uint32_t)sk_lens[si]);
+            wr_u16(stoc + 12u + si * 28u + 26u, sk_noffs[si]);
+            memcpy(stoc + s_base + (size_t)s_off, sk_data[si], sk_lens[si]);
+            s_off += (uint64_t)sk_lens[si];
+        }
+        memcpy(stoc + 12u + s_ent * 28u, sk_names, s_nbytes);
+
+        if (twd_mkdir("twd_boot_sk_dir") != 0) { free(spkg); return 42; }
+        twd_file_t sf;
+        if (twd_file_open("twd_boot_sk_dir/sk0.ttarch2",
+                          TWD_FILE_OPEN_WRITE | TWD_FILE_CREATE, &sf) != 0) {
+            free(spkg);
+            (void)twd_rmdir("twd_boot_sk_dir");
+            return 43;
+        }
+        int64_t swr = twd_file_write(&sf, spkg, 12u + s_pay);
+        int scl = twd_file_close(&sf);
+        free(spkg);
+        if (swr != (int64_t)(12u + s_pay) || scl != 0) {
+            (void)twd_file_delete("twd_boot_sk_dir/sk0.ttarch2");
+            (void)twd_rmdir("twd_boot_sk_dir");
+            return 44;
+        }
+
+        twd_boot_config_t skcfg;
+        memset(&skcfg, 0, sizeof(skcfg));
+        skcfg.game_dir = "twd_boot_sk_dir";
+        skcfg.save_dir = "twd_boot_sk_save_dir";
+        skcfg.width = 320u;
+        skcfg.height = 240u;
+        skcfg.max_frames = 3u;
+        skcfg.preferred_backend = -1;
+
+        twd_boot_stats_t skstats;
+        int skrc = twd_game_boot_run(&skcfg, &skstats);
+        (void)twd_file_delete("twd_boot_sk_dir/sk0.ttarch2");
+        (void)twd_rmdir("twd_boot_sk_dir");
+        (void)twd_rmdir("twd_boot_sk_save_dir");
+        if (skrc != 0 || skstats.boot_meshes_loaded != 1u || skstats.clean_shutdown != 1) {
+            return 45;
+        }
+        char ch_kv[64] = {0}, dn_kv[32] = {0}, hv_kv[8] = {0}, cam_kv[32] = {0}, sel_kv[8] = {0};
+        if (twd_kv_get("scene", "chore", ch_kv, sizeof(ch_kv)) <= 0 ||
+            strcmp(ch_kv, "env_trainStation_act1_cs_enterStation_1.chore") != 0 ||
+            twd_kv_get("scene", "dialog_node", dn_kv, sizeof(dn_kv)) <= 0 ||
+            strcmp(dn_kv, "cs_enterStation") != 0 ||
+            twd_kv_get("scene", "active_camera", cam_kv, sizeof(cam_kv)) <= 0 ||
+            strcmp(cam_kv, "CamMain") != 0 ||
+            twd_kv_get("hero", "Visible", hv_kv, sizeof(hv_kv)) <= 0 ||
+            strcmp(hv_kv, "1") != 0 ||
+            twd_kv_get("hero", "kGameSelectable", sel_kv, sizeof(sel_kv)) <= 0 ||
+            strcmp(sel_kv, "1") != 0) {
+            return 46;
         }
     }
 

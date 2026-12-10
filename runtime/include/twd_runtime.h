@@ -72,6 +72,7 @@ typedef struct twd_window {
     uint32_t style;
     int visible;
     char title[128];
+    void *native_hwnd;
 } twd_window_t;
 
 typedef struct twd_win_event {
@@ -198,9 +199,13 @@ void twd_dynlib_close(void *lib);
 void twd_alert(const char *title, const char *msg);
 int twd_alert_box(const char *title, const char *msg, uint32_t flags);
 
+#define TWD_WINDOW_NATIVE_GL 1u
+
 twd_window_t *twd_window_create(const char *title, int x, int y, int width, int height, uint32_t style);
 void twd_window_destroy(twd_window_t *win);
 int twd_window_is_valid(const twd_window_t *win);
+void *twd_window_native_handle(const twd_window_t *win);
+void twd_window_pump_events(twd_window_t *win);
 void twd_window_show(twd_window_t *win, int visible);
 void twd_window_set_title(twd_window_t *win, const char *title);
 int twd_window_get_title(const twd_window_t *win, char *buf, size_t cap);
@@ -383,6 +388,8 @@ void twd_gfx_draw_indexed(twd_gfx_device_t *dev, uint32_t index_count, uint32_t 
 int twd_gfx_present(twd_gfx_device_t *dev, uint32_t sync_interval);
 const uint8_t *twd_gfx_backbuffer_data(
     const twd_gfx_device_t *dev, uint32_t *out_w, uint32_t *out_h, size_t *out_size);
+int twd_gfx_readback_rgba(
+    twd_gfx_device_t *dev, uint8_t *out_rgba, uint32_t width, uint32_t height);
 int twd_gfx_draw_rect(
     twd_gfx_device_t *dev, int32_t dx, int32_t dy, int32_t dw, int32_t dh, const uint8_t rgba[4]);
 int twd_gfx_draw_line(
@@ -474,7 +481,59 @@ typedef struct twd_gfx_gl_procs {
     void (*glDeleteVertexArrays)(int32_t n, const uint32_t *arrays);
     void (*glBindVertexArray)(uint32_t array);
     int (*swap_buffers)(void *user);
+    void (*glUniform3f)(int32_t location, float v0, float v1, float v2);
+    void (*glUniform4fv)(int32_t location, int32_t count, const float *value);
+    void (*glUniformMatrix4fv)(int32_t location, int32_t count, uint8_t transpose, const float *value);
+    void (*glGetIntegerv)(uint32_t pname, int32_t *params);
+    void (*glCullFace)(uint32_t mode);
 } twd_gfx_gl_procs_t;
+
+#define TWD_BLEND_OPAQUE      0u
+#define TWD_BLEND_CUTOUT      1u
+#define TWD_BLEND_TRANSLUCENT 2u
+
+#define TWD_PASS_ALL          0u
+#define TWD_PASS_OPAQUE       1u
+#define TWD_PASS_TRANSLUCENT  2u
+
+typedef struct twd_gfx_vertex3d {
+    float pos[3];
+    float uv[2];
+    float normal[3];
+    float tangent[4];
+    uint8_t bone_idx[4];
+    float bone_weight[4];
+} twd_gfx_vertex3d_t;
+
+typedef struct twd_gfx_mesh3d_batch {
+    uint32_t start_index;
+    uint32_t index_count;
+    const twd_gfx_texture_t *tex_or_null;
+    const twd_gfx_texture_t *normal_tex_or_null;
+    const twd_gfx_texture_t *ink_tex_or_null;
+    const twd_gfx_texture_t *detail_tex_or_null;
+    uint32_t blend_mode;
+} twd_gfx_mesh3d_batch_t;
+
+typedef struct twd_gfx_scene_env {
+    float light_dir[3];
+    float light_color[3];
+    float ambient_sky[3];
+    float ambient_ground[3];
+    float fog_color[3];
+    float fog_start;
+    float fog_end;
+    float fog_density;
+    float fog_max_opacity;
+    float near_clip;
+    float far_clip;
+    float cam_pos[3];
+    uint32_t render_pass;
+    int unlit;
+} twd_gfx_scene_env_t;
+
+void twd_gfx_texture_set_alpha_class(twd_gfx_texture_t *tex, uint32_t alpha_class);
+uint32_t twd_gfx_texture_get_alpha_class(const twd_gfx_texture_t *tex);
 
 typedef struct twd_gfx_hw_stats {
     uint64_t hw_tri_flushes;
@@ -492,6 +551,22 @@ typedef struct twd_gfx_hw_stats {
 int twd_gfx_attach_gl_procs(
     twd_gfx_device_t *dev, const twd_gfx_gl_procs_t *procs, void *swap_user, int is_gles);
 void twd_gfx_get_hw_stats(const twd_gfx_device_t *dev, twd_gfx_hw_stats_t *out);
+int twd_gfx_has_hw_mesh3d(const twd_gfx_device_t *dev);
+void twd_gfx_set_scene_env(twd_gfx_device_t *dev, const twd_gfx_scene_env_t *env_or_null);
+void twd_gfx_get_scene_env(const twd_gfx_device_t *dev, twd_gfx_scene_env_t *out_env);
+int twd_gfx_draw_mesh3d_batches(
+    twd_gfx_device_t *dev,
+    const twd_gfx_buffer_t *vb3d,
+    const twd_gfx_buffer_t *ib,
+    uint32_t index_stride,
+    const twd_gfx_mesh3d_batch_t *batches,
+    uint32_t batch_count,
+    const float model_mat_col[16],
+    const float normal_mat_col[16],
+    const float view_proj_col[16],
+    const float *skin_palette_row4x4_or_null,
+    uint32_t skin_bone_count,
+    const uint8_t rgba[4]);
 
 /* DXBC -> GLSL ES 3.00 / SPIR-V Shader Translation & Cache */
 #define TWD_SHADER_STAGE_VS 0u
@@ -1065,6 +1140,24 @@ typedef struct twd_chore_agent_ref {
     int has_visible;
 } twd_chore_agent_ref_t;
 
+typedef struct twd_chore_clip {
+    uint64_t res_crc;
+    char res_name[128];
+    char agent_name[64];
+    float start_time;
+    float end_time;
+    float length_sec;
+    int32_t priority;
+    int loop;
+    int enabled;
+} twd_chore_clip_t;
+
+typedef struct twd_chore_active_clip {
+    const twd_chore_clip_t *clip;
+    float local_time_sec;
+    float weight;
+} twd_chore_active_clip_t;
+
 typedef struct twd_chore {
     char name[128];
     char scene_name[128];
@@ -1072,11 +1165,19 @@ typedef struct twd_chore {
     uint32_t resource_count;
     uint32_t agent_count;
     twd_chore_agent_ref_t agents[TWD_CHORE_MAX_AGENTS];
+    uint32_t clip_count;
+    twd_chore_clip_t *clips;
 } twd_chore_t;
 
 int twd_chore_parse_memory(const void *data, size_t size, twd_chore_t *out);
 void twd_chore_free(twd_chore_t *ch);
 void twd_chore_apply_scene(const twd_chore_t *ch, float time_sec, twd_scene_t *sc);
+uint32_t twd_chore_sample_agent_clips(
+    const twd_chore_t *ch,
+    const char *agent_name,
+    float chore_time_sec,
+    twd_chore_active_clip_t *out_clips,
+    uint32_t max_clips);
 
 /* Telltale D3DMesh (.d3dmesh / T3MeshData / T3GFXBuffer) parser, VB/IB GPU upload & wire/shaded draw */
 #define TWD_D3DMESH_MAX_BATCHES   64u
@@ -1111,6 +1212,9 @@ typedef struct twd_d3dmesh {
     uint32_t texture_count;
     char textures[TWD_D3DMESH_MAX_TEXTURES][128];
     uint64_t texture_crcs[TWD_D3DMESH_MAX_TEXTURES];
+    uint64_t normal_crcs[TWD_D3DMESH_MAX_TEXTURES];
+    uint64_t ink_crcs[TWD_D3DMESH_MAX_TEXTURES];
+    uint64_t detail_crcs[TWD_D3DMESH_MAX_TEXTURES];
     uint32_t material_count;
     char materials[TWD_D3DMESH_MAX_MATERIALS][128];
     uint64_t material_crcs[TWD_D3DMESH_MAX_MATERIALS];
@@ -1121,7 +1225,21 @@ typedef struct twd_d3dmesh {
     uint32_t index_stride;
     uint8_t *index_data;
     size_t index_bytes;
+    uint32_t bone_count;
+    uint64_t *bone_crcs;
+    float *bone_inv_bind;
+    uint8_t *blend_indices;
+    uint32_t *blend_weights;
+    int8_t *normals;
+    int8_t *tangents;
 } twd_d3dmesh_t;
+
+typedef struct twd_d3dmesh_mat_maps {
+    const twd_gfx_texture_t *diffuse;
+    const twd_gfx_texture_t *normal;
+    const twd_gfx_texture_t *ink;
+    const twd_gfx_texture_t *detail;
+} twd_d3dmesh_mat_maps_t;
 
 typedef struct twd_d3dmesh_gpu {
     twd_gfx_buffer_t *vb;
@@ -1130,6 +1248,7 @@ typedef struct twd_d3dmesh_gpu {
     uint32_t vertex_stride;
     uint32_t index_count;
     uint32_t index_stride;
+    twd_gfx_buffer_t *vb3d;
 } twd_d3dmesh_gpu_t;
 
 int twd_d3dmesh_parse_memory(const void *data, size_t size, twd_d3dmesh_t *out);
@@ -1185,6 +1304,151 @@ int twd_d3dmesh_draw_camera_xform(
     const float obj_scale[3],
     const uint8_t rgba[4]);
 
+/* Telltale Skeleton (.skl), Animation (.anm), Skinning & Bone Attachment */
+#define TWD_SKEL_MAX_BONES 256u
+
+typedef struct twd_skeleton_bone {
+    uint64_t joint_crc;
+    uint64_t parent_crc;
+    int32_t parent_index;
+    uint64_t mirror_crc;
+    int32_t mirror_index;
+    float local_pos[3];
+    float local_quat[4]; /* x, y, z, w */
+    float rest_rot[4];   /* x, y, z, w */
+    float rest_pos[3];
+    float global_trans_scale[3];
+    float local_trans_scale[3];
+    float anim_trans_scale[3];
+    uint32_t flags;
+} twd_skeleton_bone_t;
+
+typedef struct twd_skeleton {
+    uint32_t bone_count;
+    twd_skeleton_bone_t *bones;
+    float *inv_bind_mats; /* bone_count * 16 floats (row-major 4x4, M[r*4+c]) */
+} twd_skeleton_t;
+
+typedef struct twd_anm_cspk2 {
+    float dpos_min[3];
+    float dpos_scale[3];
+    float drot_min[3];
+    float drot_scale[3];
+    float fpos_min[3];
+    float fpos_scale[3];
+    float time_scale;
+    uint32_t bone_count;
+    uint32_t sample_bytes;
+    uint64_t *bone_crcs;
+    uint8_t *samples;
+    uint32_t cmd_count;
+    uint32_t *cmds;
+} twd_anm_cspk2_t;
+
+typedef struct twd_anm_root_key {
+    float time_sec;
+    float pos[3];
+    float quat[4];
+} twd_anm_root_key_t;
+
+typedef struct twd_anm {
+    char name[128];
+    uint64_t name_crc;
+    uint32_t version;
+    uint32_t flags;
+    float length_sec;
+    uint32_t additive_mask;
+    int is_additive;
+    int has_cspk2;
+    twd_anm_cspk2_t cspk2;
+    uint32_t root_key_count;
+    twd_anm_root_key_t *root_keys;
+} twd_anm_t;
+
+typedef struct twd_pose_bone {
+    float pos[3];
+    float quat[4];
+    uint8_t has_pos;
+    uint8_t has_rot;
+} twd_pose_bone_t;
+
+int twd_skeleton_parse_memory(const void *data, size_t size, twd_skeleton_t *out);
+void twd_skeleton_free(twd_skeleton_t *skl);
+int twd_skeleton_find_bone(const twd_skeleton_t *skl, uint64_t joint_crc);
+void twd_skeleton_eval_fk(
+    const twd_skeleton_t *skl,
+    const twd_pose_bone_t *local_poses_or_null,
+    float *out_world_mats);
+void twd_skeleton_init_rest_pose(
+    const twd_skeleton_t *skl,
+    twd_pose_bone_t *out_local_poses);
+
+int twd_anm_parse_memory(const void *data, size_t size, twd_anm_t *out);
+void twd_anm_free(twd_anm_t *anm);
+void twd_anm_eval_skeleton_pose(
+    const twd_anm_t *anm,
+    const twd_skeleton_t *skl,
+    float time_sec,
+    float weight,
+    int loop,
+    twd_pose_bone_t *io_local_poses);
+
+void twd_d3dmesh_build_skin_palette(
+    const twd_d3dmesh_t *mesh,
+    const twd_skeleton_t *skl,
+    const float *bone_world_mats,
+    float *out_palette_mats);
+
+int twd_d3dmesh_draw_camera_gpu(
+    twd_gfx_device_t *dev,
+    const twd_d3dmesh_t *mesh,
+    const twd_d3dmesh_gpu_t *gpu_or_null,
+    const twd_gfx_texture_t *const *batch_textures,
+    uint32_t batch_texture_count,
+    const float cam_pos[3],
+    float cam_yaw,
+    float cam_pitch,
+    float fov_deg,
+    const float obj_pos[3],
+    const float obj_quat_or_null[4],
+    const float obj_scale[3],
+    const float *skin_palette_or_null,
+    uint32_t skin_bone_count,
+    const uint8_t rgba[4]);
+
+int twd_d3dmesh_draw_camera_gpu_mat(
+    twd_gfx_device_t *dev,
+    const twd_d3dmesh_t *mesh,
+    const twd_d3dmesh_gpu_t *gpu_or_null,
+    const twd_d3dmesh_mat_maps_t *mat_maps,
+    uint32_t mat_map_count,
+    const float cam_pos[3],
+    float cam_yaw,
+    float cam_pitch,
+    float fov_deg,
+    const float obj_pos[3],
+    const float obj_quat_or_null[4],
+    const float obj_scale[3],
+    const float *skin_palette_or_null,
+    uint32_t skin_bone_count,
+    const uint8_t rgba[4]);
+
+int twd_d3dmesh_draw_camera_skinned(
+    twd_gfx_device_t *dev,
+    const twd_d3dmesh_t *mesh,
+    const twd_gfx_texture_t *const *batch_textures,
+    uint32_t batch_texture_count,
+    const float cam_pos[3],
+    float cam_yaw,
+    float cam_pitch,
+    float fov_deg,
+    const float obj_pos[3],
+    const float obj_quat_or_null[4],
+    const float obj_scale[3],
+    const float *skin_palette_or_null,
+    uint32_t skin_bone_count,
+    const uint8_t rgba[4]);
+
 /* --- Lua 5.2 script chunk unwrapper & lightweight boot VM --- */
 typedef enum twd_lua_chunk_kind {
     TWD_LUA_CHUNK_UNKNOWN = 0,
@@ -1234,12 +1498,22 @@ void twd_lua_free_buf(void *ptr);
 twd_lua_vm_t *twd_lua_vm_create(void);
 void twd_lua_vm_destroy(twd_lua_vm_t *vm);
 int twd_lua_vm_register(twd_lua_vm_t *vm, const char *name, twd_lua_cfunc_t fn, void *user);
+int twd_lua_vm_set_table_cfunc(twd_lua_vm_t *vm,
+                               const char *table_name,
+                               const char *field_name,
+                               twd_lua_cfunc_t fn,
+                               void *user);
 int twd_lua_vm_set_global_str(twd_lua_vm_t *vm, const char *name, const char *val);
 int twd_lua_vm_set_global_num(twd_lua_vm_t *vm, const char *name, float val);
 int twd_lua_vm_set_global_bool(twd_lua_vm_t *vm, const char *name, int val);
 const twd_lua_val_t *twd_lua_vm_get_global(const twd_lua_vm_t *vm, const char *name);
 int twd_lua_vm_exec_buffer(twd_lua_vm_t *vm, const void *data, size_t len, const char *chunk_name);
 int twd_lua_vm_exec_vfs(twd_lua_vm_t *vm, const char *rel_path);
+int twd_lua_vm_call_val(twd_lua_vm_t *vm,
+                        const twd_lua_val_t *fn_val,
+                        int argc,
+                        const twd_lua_val_t *argv,
+                        twd_lua_val_t *out_ret);
 int twd_lua_vm_call_global(twd_lua_vm_t *vm,
                            const char *name,
                            int argc,

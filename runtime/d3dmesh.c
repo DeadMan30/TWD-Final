@@ -172,6 +172,12 @@ void twd_d3dmesh_free(twd_d3dmesh_t *mesh) {
     free(mesh->batches);
     free(mesh->vertex_data);
     free(mesh->index_data);
+    free(mesh->bone_crcs);
+    free(mesh->bone_inv_bind);
+    free(mesh->blend_indices);
+    free(mesh->blend_weights);
+    free(mesh->normals);
+    free(mesh->tangents);
     memset(mesh, 0, sizeof(*mesh));
 }
 
@@ -322,11 +328,29 @@ int twd_d3dmesh_parse_memory(const void *data, size_t size, twd_d3dmesh_t *out) 
                 lp += 8u; /* lightmap area + prop key base */
                 out->vertex_count = dm_rd_u32(buf + lp);
                 lp += 8u; /* vertex_count + flags */
+                /* Derive a conservative bounding sphere from AABB if retail bsphere fields are shifted or invalid. */
+                if (out->bbox_minmax[3] >= out->bbox_minmax[0] &&
+                    out->bbox_minmax[4] >= out->bbox_minmax[1] &&
+                    out->bbox_minmax[5] >= out->bbox_minmax[2]) {
+                    float cx = 0.5f * (out->bbox_minmax[0] + out->bbox_minmax[3]);
+                    float cy = 0.5f * (out->bbox_minmax[1] + out->bbox_minmax[4]);
+                    float cz = 0.5f * (out->bbox_minmax[2] + out->bbox_minmax[5]);
+                    float hx = 0.5f * (out->bbox_minmax[3] - out->bbox_minmax[0]);
+                    float hy = 0.5f * (out->bbox_minmax[4] - out->bbox_minmax[1]);
+                    float hz = 0.5f * (out->bbox_minmax[5] - out->bbox_minmax[2]);
+                    float rad = sqrtf(hx * hx + hy * hy + hz * hz);
+                    if (rad > 0.0f) {
+                        out->bsphere_xyzr[0] = cx;
+                        out->bsphere_xyzr[1] = cy;
+                        out->bsphere_xyzr[2] = cz;
+                        out->bsphere_xyzr[3] = rad;
+                    }
+                }
             }
         }
     }
 
-    /* Parse mTextures & mMaterials, skip mMaterialOverrides, mBones, mLocalTransforms, mMaterialRequirements */
+    /* Parse mTextures, mMaterials, and mBones (ci == 3); skip mMaterialOverrides, mLocalTransforms, mMaterialRequirements */
     for (int ci = 0; ci < 6; ++ci) {
         size_t c_s = 0u, c_e = 0u;
         if (dm_read_block(buf, md_end, &mp, &c_s, &c_e) != 0) {
@@ -337,10 +361,21 @@ int twd_d3dmesh_parse_memory(const void *data, size_t size, twd_d3dmesh_t *out) 
             dm_parse_textures_block(buf + c_s, c_e - c_s, out);
         } else if (ci == 1) {
             dm_parse_materials_block(buf + c_s, c_e - c_s, out);
+        } else if (ci == 3 && c_e - c_s >= 4u) {
+            uint32_t bcnt = dm_rd_u32(buf + c_s);
+            if (bcnt > 0u && bcnt <= TWD_SKEL_MAX_BONES && c_e - c_s == 4u + (size_t)bcnt * 56u) {
+                out->bone_crcs = (uint64_t *)calloc((size_t)bcnt, sizeof(uint64_t));
+                if (out->bone_crcs) {
+                    for (uint32_t bi = 0u; bi < bcnt; ++bi) {
+                        out->bone_crcs[bi] = dm_rd_u64(buf + c_s + 4u + (size_t)bi * 56u);
+                    }
+                    out->bone_count = bcnt;
+                }
+            }
         }
     }
 
-    /* Resolve per-material diffuse texture CRCs from mInternalResources (saved_after_header .. md_start) */
+    /* Resolve per-material diffuse, normal, ink, and detail CRCs from mInternalResources (saved_after_header .. md_start) */
     if (saved_after_header < md_start && md_start - saved_after_header >= 24u) {
         static const uint64_t k_diff_keys[3] = {
             0x8648fa82d1dbee1aULL, /* "Material - Diffuse Texture" */
@@ -348,6 +383,10 @@ int twd_d3dmesh_parse_memory(const void *data, size_t size, twd_d3dmesh_t *out) 
             0xb38c7b2d005540eeULL  /* "Base Texture" */
         };
         static const uint64_t k_sky_tex_key = 0x0f44474aa20aa156ULL;
+        static const uint64_t k_norm_key = 0x1e3f6b9f2550389dULL;   /* "Material - Normal Map Texture" */
+        static const uint64_t k_norm_fb_key = 0x7498a5f1b80ad419ULL;
+        static const uint64_t k_ink_key = 0xff787a61eac8a5b5ULL;    /* "Material - Ink Texture" */
+        static const uint64_t k_detail_key = 0x4930b970a7fd511fULL; /* "Material - Detail Texture" */
         size_t irp = saved_after_header;
         uint32_t ir_cnt = dm_rd_u32(buf + irp);
         irp += 4u;
@@ -360,28 +399,40 @@ int twd_d3dmesh_parse_memory(const void *data, size_t size, twd_d3dmesh_t *out) 
                 size_t pay_e = (bsz <= md_start - (irp + 16u)) ? (irp + 16u + (size_t)bsz) : md_start;
                 uint64_t diff_tex = 0ULL;
                 uint64_t sky_fb = 0ULL;
+                uint64_t norm_tex = 0ULL;
+                uint64_t norm_fb = 0ULL;
+                uint64_t ink_tex = 0ULL;
+                uint64_t det_tex = 0ULL;
                 if (pay_s + 16u <= pay_e) {
                     for (size_t si = pay_s; si + 16u <= pay_e; ++si) {
                         uint64_t kcrc = dm_rd_u64(buf + si);
-                        if (kcrc == k_diff_keys[0] || kcrc == k_diff_keys[1] || kcrc == k_diff_keys[2]) {
-                            uint64_t v = dm_rd_u64(buf + si + 8u);
-                            if (v != 0ULL && v != 0xffffffffffffffffULL) {
-                                diff_tex = v;
-                                break;
-                            }
+                        uint64_t v = dm_rd_u64(buf + si + 8u);
+                        if (v == 0ULL || v == 0xffffffffffffffffULL) continue;
+                        if (diff_tex == 0ULL &&
+                            (kcrc == k_diff_keys[0] || kcrc == k_diff_keys[1] || kcrc == k_diff_keys[2])) {
+                            diff_tex = v;
                         } else if (sky_fb == 0ULL && kcrc == k_sky_tex_key) {
-                            uint64_t v = dm_rd_u64(buf + si + 8u);
-                            if (v != 0ULL && v != 0xffffffffffffffffULL) {
-                                sky_fb = v;
-                            }
+                            sky_fb = v;
+                        } else if (norm_tex == 0ULL && kcrc == k_norm_key) {
+                            norm_tex = v;
+                        } else if (norm_fb == 0ULL && kcrc == k_norm_fb_key) {
+                            norm_fb = v;
+                        } else if (ink_tex == 0ULL && kcrc == k_ink_key) {
+                            ink_tex = v;
+                        } else if (det_tex == 0ULL && kcrc == k_detail_key) {
+                            det_tex = v;
                         }
                     }
                 }
                 if (diff_tex == 0ULL) diff_tex = sky_fb;
-                if (diff_tex != 0ULL) {
+                if (norm_tex == 0ULL) norm_tex = norm_fb;
+                if (diff_tex != 0ULL || norm_tex != 0ULL || ink_tex != 0ULL || det_tex != 0ULL) {
                     for (uint32_t mi = 0u; mi < out->material_count && mi < TWD_D3DMESH_MAX_TEXTURES; ++mi) {
                         if (out->material_crcs[mi] == sym || out->material_base_crcs[mi] == sym) {
-                            out->texture_crcs[mi] = diff_tex;
+                            if (diff_tex != 0ULL) out->texture_crcs[mi] = diff_tex;
+                            if (norm_tex != 0ULL) out->normal_crcs[mi] = norm_tex;
+                            if (ink_tex != 0ULL) out->ink_crcs[mi] = ink_tex;
+                            if (det_tex != 0ULL) out->detail_crcs[mi] = det_tex;
                             if (mi + 1u > out->texture_count) out->texture_count = mi + 1u;
                         }
                     }
@@ -406,6 +457,18 @@ int twd_d3dmesh_parse_memory(const void *data, size_t size, twd_d3dmesh_t *out) 
                         out->texture_count++;
                     }
                 }
+            }
+        }
+        /* Also populate normal/ink/detail fallback for single-material meshes when material CRC didn't match mInternalResources sym */
+        if (out->material_count <= 1u || (out->normal_crcs[0] == 0ULL && out->ink_crcs[0] == 0ULL)) {
+            size_t scan_end = md_start - 16u;
+            for (size_t si = saved_after_header; si <= scan_end; ++si) {
+                uint64_t kcrc = dm_rd_u64(buf + si);
+                uint64_t tcrc = dm_rd_u64(buf + si + 8u);
+                if (tcrc == 0ULL || tcrc == 0xffffffffffffffffULL) continue;
+                if (out->normal_crcs[0] == 0ULL && kcrc == k_norm_key) out->normal_crcs[0] = tcrc;
+                else if (out->ink_crcs[0] == 0ULL && kcrc == k_ink_key) out->ink_crcs[0] = tcrc;
+                else if (out->detail_crcs[0] == 0ULL && kcrc == k_detail_key) out->detail_crcs[0] = tcrc;
             }
         }
     }
@@ -442,6 +505,7 @@ int twd_d3dmesh_parse_memory(const void *data, size_t size, twd_d3dmesh_t *out) 
             size_t sum_async = 0u;
             int table_ok = 1;
             int ib_idx = -1, vb_pos_idx = -1, vb_uv_idx = -1;
+            int vb_bw_idx = -1, vb_bi_idx = -1, vb_norm_idx = -1, vb_tan_idx = -1;
             uint32_t vb_pos_fmt = 0u;
             uint32_t vb_uv_fmt = 0u;
             uint32_t vb_uv_stride = 0u;
@@ -471,6 +535,18 @@ int twd_d3dmesh_parse_memory(const void *data, size_t size, twd_d3dmesh_t *out) 
                             (stride == 12u && fmt == 0u && usage == 41u))) {
                     vb_pos_idx = (int)bi;
                     vb_pos_fmt = fmt;
+                } else if (ib_idx >= 0 && vb_bw_idx < 0 && out->bone_count > 0u &&
+                           (int)bi != vb_pos_idx && stride == 4u && fmt == 41u) {
+                    vb_bw_idx = (int)bi;
+                } else if (ib_idx >= 0 && vb_bi_idx < 0 && out->bone_count > 0u &&
+                           stride == 4u && fmt == 32u) {
+                    vb_bi_idx = (int)bi;
+                } else if (ib_idx >= 0 && vb_norm_idx < 0 &&
+                           stride == 4u && (fmt == 37u || (fmt == 0u && usage == 41u))) {
+                    vb_norm_idx = (int)bi;
+                } else if (ib_idx >= 0 && vb_norm_idx >= 0 && vb_tan_idx < 0 &&
+                           stride == 4u && (fmt == 37u || (fmt == 0u && usage == 41u))) {
+                    vb_tan_idx = (int)bi;
                 } else if (ib_idx >= 0 && vb_uv_idx < 0 &&
                            ((stride == 4u && fmt == 24u) ||
                             (stride == 8u && fmt == 2u && usage == 9u))) {
@@ -563,6 +639,33 @@ int twd_d3dmesh_parse_memory(const void *data, size_t size, twd_d3dmesh_t *out) 
                 }
                 out->ib_or_vb_verts = vcnt;
                 out->vertex_count = vcnt;
+                if (vb_bi_idx >= 0 && dm_rd_u32(tbl + (size_t)vb_bi_idx * 20u + 12u) == vcnt) {
+                    out->blend_indices = (uint8_t *)malloc((size_t)vcnt * 4u);
+                    if (out->blend_indices) {
+                        memcpy(out->blend_indices, async_ptr + offsets[vb_bi_idx], (size_t)vcnt * 4u);
+                    }
+                }
+                if (vb_bw_idx >= 0 && dm_rd_u32(tbl + (size_t)vb_bw_idx * 20u + 12u) == vcnt) {
+                    out->blend_weights = (uint32_t *)malloc((size_t)vcnt * sizeof(uint32_t));
+                    if (out->blend_weights) {
+                        const uint8_t *bwsrc = async_ptr + offsets[vb_bw_idx];
+                        for (uint32_t vi = 0u; vi < vcnt; ++vi) {
+                            out->blend_weights[vi] = dm_rd_u32(bwsrc + (size_t)vi * 4u);
+                        }
+                    }
+                }
+                if (vb_norm_idx >= 0 && dm_rd_u32(tbl + (size_t)vb_norm_idx * 20u + 12u) == vcnt) {
+                    out->normals = (int8_t *)malloc((size_t)vcnt * 4u);
+                    if (out->normals) {
+                        memcpy(out->normals, async_ptr + offsets[vb_norm_idx], (size_t)vcnt * 4u);
+                    }
+                }
+                if (vb_tan_idx >= 0 && dm_rd_u32(tbl + (size_t)vb_tan_idx * 20u + 12u) == vcnt) {
+                    out->tangents = (int8_t *)malloc((size_t)vcnt * 4u);
+                    if (out->tangents) {
+                        memcpy(out->tangents, async_ptr + offsets[vb_tan_idx], (size_t)vcnt * 4u);
+                    }
+                }
                 out->vertex_stride = out_stride;
                 out->vertex_bytes = vbytes;
                 return 0;
@@ -605,6 +708,112 @@ int twd_d3dmesh_parse_memory(const void *data, size_t size, twd_d3dmesh_t *out) 
     return 0;
 }
 
+static uint32_t dm_read_index(const twd_d3dmesh_t *mesh, uint32_t elem, uint32_t vcnt) {
+    size_t ioff = (size_t)elem * (size_t)mesh->index_stride;
+    uint32_t idx = (mesh->index_stride == 2u)
+        ? (uint32_t)dm_rd_u16(mesh->index_data + ioff)
+        : dm_rd_u32(mesh->index_data + ioff);
+    return (idx < vcnt) ? idx : 0u;
+}
+
+static void dm_read_uv(const uint8_t *vp, uint32_t stride, float *out_u, float *out_v) {
+    if (stride >= 32u) {
+        *out_u = dm_rd_f32(vp + 24u);
+        *out_v = dm_rd_f32(vp + 28u);
+    } else if (stride >= 20u) {
+        *out_u = dm_rd_f32(vp + 12u);
+        *out_v = dm_rd_f32(vp + 16u);
+    } else {
+        *out_u = 0.0f;
+        *out_v = 0.0f;
+    }
+}
+
+static void dm_unpack_blend_weights(uint32_t u, float w_out[4]) {
+    float wrx = (float)(u & 0x3ffu) / 1023.0f;
+    float wry = (float)((u >> 10u) & 0x3ffu) / 1023.0f;
+    float wrz = (float)((u >> 20u) & 0x3ffu) / 1023.0f;
+    float wrw = (float)((u >> 30u) & 0x3u) / 3.0f;
+    w_out[1] = (wrx * 0.25f + wrw * 0.75f) * 0.5f;
+    w_out[2] = wry * 0.3334f;
+    w_out[3] = wrz * 0.25f;
+    w_out[0] = 1.0f - (w_out[1] + w_out[2] + w_out[3]);
+    if (w_out[0] < 0.0f) w_out[0] = 0.0f;
+}
+
+static void dm_norm3(float v[3]) {
+    float l2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    if (l2 > 1e-12f) {
+        float inv = 1.0f / sqrtf(l2);
+        v[0] *= inv;
+        v[1] *= inv;
+        v[2] *= inv;
+    } else {
+        v[0] = 0.0f;
+        v[1] = 1.0f;
+        v[2] = 0.0f;
+    }
+}
+
+static void dm_eval_scene_color_fog(
+    const twd_gfx_scene_env_t *env,
+    float nx, float ny, float nz, float cam_dist,
+    const uint8_t base_rgba[4], uint8_t out_rgba[4]) {
+    float lr = 1.0f, lg = 1.0f, lb = 1.0f;
+    if (!env->unlit) {
+        float lx = env->light_dir[0], ly = env->light_dir[1], lz = env->light_dir[2];
+        float ndotl = nx * lx + ny * ly + nz * lz;
+        if (ndotl < 0.0f) ndotl = 0.0f;
+        float hemi = ny * 0.5f + 0.5f;
+        if (hemi < 0.0f) hemi = 0.0f;
+        if (hemi > 1.0f) hemi = 1.0f;
+        float ar = env->ambient_ground[0] + (env->ambient_sky[0] - env->ambient_ground[0]) * hemi;
+        float ag = env->ambient_ground[1] + (env->ambient_sky[1] - env->ambient_ground[1]) * hemi;
+        float ab = env->ambient_ground[2] + (env->ambient_sky[2] - env->ambient_ground[2]) * hemi;
+        lr = ar + env->light_color[0] * ndotl;
+        lg = ag + env->light_color[1] * ndotl;
+        lb = ab + env->light_color[2] * ndotl;
+        if (lr < 0.05f) lr = 0.05f;
+        if (lg < 0.05f) lg = 0.05f;
+        if (lb < 0.05f) lb = 0.05f;
+        if (lr > 1.25f) lr = 1.25f;
+        if (lg > 1.25f) lg = 1.25f;
+        if (lb > 1.25f) lb = 1.25f;
+    }
+    float cr = ((float)base_rgba[0] / 255.0f) * lr;
+    float cg = ((float)base_rgba[1] / 255.0f) * lg;
+    float cb = ((float)base_rgba[2] / 255.0f) * lb;
+    if (env->fog_max_opacity > 0.0001f) {
+        float d = cam_dist - env->fog_start;
+        if (d < 0.0f) d = 0.0f;
+        float ff = 0.0f;
+        if (env->fog_density > 0.0001f) {
+            ff = 1.0f - expf(-env->fog_density * d);
+        } else {
+            float span = env->fog_end - env->fog_start;
+            if (span < 0.001f) span = 0.001f;
+            ff = d / span;
+        }
+        if (ff < 0.0f) ff = 0.0f;
+        if (ff > 1.0f) ff = 1.0f;
+        float eff_max = env->unlit ? (env->fog_max_opacity * 0.35f) : env->fog_max_opacity;
+        ff *= eff_max;
+        cr = cr + (env->fog_color[0] - cr) * ff;
+        cg = cg + (env->fog_color[1] - cg) * ff;
+        cb = cb + (env->fog_color[2] - cb) * ff;
+    }
+    if (cr < 0.0f) cr = 0.0f;
+    if (cg < 0.0f) cg = 0.0f;
+    if (cb < 0.0f) cb = 0.0f;
+    if (cr > 1.0f) cr = 1.0f;
+    if (cg > 1.0f) cg = 1.0f;
+    if (cb > 1.0f) cb = 1.0f;
+    out_rgba[0] = (uint8_t)(cr * 255.0f + 0.5f);
+    out_rgba[1] = (uint8_t)(cg * 255.0f + 0.5f);
+    out_rgba[2] = (uint8_t)(cb * 255.0f + 0.5f);
+    out_rgba[3] = base_rgba[3];
+}
+
 int twd_d3dmesh_upload_gfx(
     twd_gfx_device_t *dev, const twd_d3dmesh_t *mesh, twd_d3dmesh_gpu_t *out_gpu) {
     if (!dev || !mesh || !out_gpu) return -1;
@@ -621,6 +830,126 @@ int twd_d3dmesh_upload_gfx(
             return -1;
         }
     }
+    uint32_t vcnt = (mesh->vertex_stride >= 12u)
+        ? (uint32_t)(mesh->vertex_bytes / mesh->vertex_stride) : 0u;
+    if (vcnt > 0u && mesh->vertex_data) {
+        twd_gfx_vertex3d_t *packed = (twd_gfx_vertex3d_t *)calloc(vcnt, sizeof(*packed));
+        if (packed) {
+            for (uint32_t vi = 0u; vi < vcnt; ++vi) {
+                const uint8_t *vp = mesh->vertex_data + (size_t)vi * (size_t)mesh->vertex_stride;
+                twd_gfx_vertex3d_t *dst = &packed[vi];
+                dst->pos[0] = dm_rd_f32(vp + 0u);
+                dst->pos[1] = dm_rd_f32(vp + 4u);
+                dst->pos[2] = dm_rd_f32(vp + 8u);
+                dm_read_uv(vp, mesh->vertex_stride, &dst->uv[0], &dst->uv[1]);
+                if (mesh->normals) {
+                    dst->normal[0] = (float)mesh->normals[(size_t)vi * 4u + 0u] / 127.0f;
+                    dst->normal[1] = (float)mesh->normals[(size_t)vi * 4u + 1u] / 127.0f;
+                    dst->normal[2] = (float)mesh->normals[(size_t)vi * 4u + 2u] / 127.0f;
+                    dm_norm3(dst->normal);
+                }
+                if (mesh->tangents) {
+                    dst->tangent[0] = (float)mesh->tangents[(size_t)vi * 4u + 0u] / 127.0f;
+                    dst->tangent[1] = (float)mesh->tangents[(size_t)vi * 4u + 1u] / 127.0f;
+                    dst->tangent[2] = (float)mesh->tangents[(size_t)vi * 4u + 2u] / 127.0f;
+                    dm_norm3(dst->tangent);
+                    dst->tangent[3] = (mesh->tangents[(size_t)vi * 4u + 3u] < 0) ? -1.0f : 1.0f;
+                }
+                if (mesh->blend_indices && mesh->blend_weights) {
+                    memcpy(dst->bone_idx, &mesh->blend_indices[(size_t)vi * 4u], 4u);
+                    dm_unpack_blend_weights(mesh->blend_weights[vi], dst->bone_weight);
+                } else {
+                    dst->bone_weight[0] = 1.0f;
+                }
+            }
+            if (!mesh->normals && mesh->index_data &&
+                (mesh->index_stride == 2u || mesh->index_stride == 4u) &&
+                mesh->index_count >= 3u) {
+                uint32_t tri_cnt = mesh->index_count / 3u;
+                for (uint32_t t = 0u; t < tri_cnt; ++t) {
+                    uint32_t i0 = dm_read_index(mesh, t * 3u + 0u, vcnt);
+                    uint32_t i1 = dm_read_index(mesh, t * 3u + 1u, vcnt);
+                    uint32_t i2 = dm_read_index(mesh, t * 3u + 2u, vcnt);
+                    const float *p0 = packed[i0].pos;
+                    const float *p1 = packed[i1].pos;
+                    const float *p2 = packed[i2].pos;
+                    float ax = p1[0] - p0[0], ay = p1[1] - p0[1], az = p1[2] - p0[2];
+                    float bx = p2[0] - p0[0], by = p2[1] - p0[1], bz = p2[2] - p0[2];
+                    float fn[3];
+                    fn[0] = ay * bz - az * by;
+                    fn[1] = az * bx - ax * bz;
+                    fn[2] = ax * by - ay * bx;
+                    uint32_t ids[3];
+                    ids[0] = i0; ids[1] = i1; ids[2] = i2;
+                    for (int k = 0; k < 3; ++k) {
+                        packed[ids[k]].normal[0] += fn[0];
+                        packed[ids[k]].normal[1] += fn[1];
+                        packed[ids[k]].normal[2] += fn[2];
+                    }
+                }
+                for (uint32_t vi = 0u; vi < vcnt; ++vi) {
+                    dm_norm3(packed[vi].normal);
+                }
+            }
+            if (!mesh->tangents) {
+                if (mesh->index_data && (mesh->index_stride == 2u || mesh->index_stride == 4u) &&
+                    mesh->index_count >= 3u) {
+                    uint32_t tri_cnt = mesh->index_count / 3u;
+                    for (uint32_t t = 0u; t < tri_cnt; ++t) {
+                        uint32_t i0 = dm_read_index(mesh, t * 3u + 0u, vcnt);
+                        uint32_t i1 = dm_read_index(mesh, t * 3u + 1u, vcnt);
+                        uint32_t i2 = dm_read_index(mesh, t * 3u + 2u, vcnt);
+                        const float *p0 = packed[i0].pos, *p1 = packed[i1].pos, *p2 = packed[i2].pos;
+                        float dx1 = p1[0] - p0[0], dy1 = p1[1] - p0[1], dz1 = p1[2] - p0[2];
+                        float dx2 = p2[0] - p0[0], dy2 = p2[1] - p0[1], dz2 = p2[2] - p0[2];
+                        float du1 = packed[i1].uv[0] - packed[i0].uv[0];
+                        float dv1 = packed[i1].uv[1] - packed[i0].uv[1];
+                        float du2 = packed[i2].uv[0] - packed[i0].uv[0];
+                        float dv2 = packed[i2].uv[1] - packed[i0].uv[1];
+                        float det = du1 * dv2 - du2 * dv1;
+                        if (fabsf(det) > 1e-8f) {
+                            float inv = 1.0f / det;
+                            float tx = (dx1 * dv2 - dx2 * dv1) * inv;
+                            float ty = (dy1 * dv2 - dy2 * dv1) * inv;
+                            float tz = (dz1 * dv2 - dz2 * dv1) * inv;
+                            uint32_t ids[3];
+                            ids[0] = i0; ids[1] = i1; ids[2] = i2;
+                            for (int k = 0; k < 3; ++k) {
+                                packed[ids[k]].tangent[0] += tx;
+                                packed[ids[k]].tangent[1] += ty;
+                                packed[ids[k]].tangent[2] += tz;
+                            }
+                        }
+                    }
+                }
+                for (uint32_t vi = 0u; vi < vcnt; ++vi) {
+                    float *tn = packed[vi].tangent;
+                    const float *nm = packed[vi].normal;
+                    float dot_nt = tn[0] * nm[0] + tn[1] * nm[1] + tn[2] * nm[2];
+                    tn[0] -= nm[0] * dot_nt;
+                    tn[1] -= nm[1] * dot_nt;
+                    tn[2] -= nm[2] * dot_nt;
+                    float l2 = tn[0] * tn[0] + tn[1] * tn[1] + tn[2] * tn[2];
+                    if (l2 > 1e-6f) {
+                        float inv = 1.0f / sqrtf(l2);
+                        tn[0] *= inv; tn[1] *= inv; tn[2] *= inv;
+                    } else {
+                        /* Fallback basis orthogonal to vertex normal */
+                        float ax = (fabsf(nm[1]) < 0.9f) ? 0.0f : 1.0f;
+                        float ay = (fabsf(nm[1]) < 0.9f) ? 1.0f : 0.0f;
+                        tn[0] = ay * nm[2];
+                        tn[1] = -ax * nm[2];
+                        tn[2] = ax * nm[1] - ay * nm[0];
+                        dm_norm3(tn);
+                    }
+                    tn[3] = 1.0f;
+                }
+            }
+            out_gpu->vb3d = twd_gfx_buffer_create(
+                dev, TWD_GFX_BUF_VERTEX, (size_t)vcnt * sizeof(*packed), packed);
+            free(packed);
+        }
+    }
     out_gpu->vertex_count = mesh->vertex_count;
     out_gpu->vertex_stride = mesh->vertex_stride;
     out_gpu->index_count = mesh->index_count;
@@ -630,6 +959,7 @@ int twd_d3dmesh_upload_gfx(
 
 void twd_d3dmesh_gpu_free(twd_d3dmesh_gpu_t *gpu) {
     if (!gpu) return;
+    if (gpu->vb3d) twd_gfx_buffer_destroy(gpu->vb3d);
     if (gpu->vb) twd_gfx_buffer_destroy(gpu->vb);
     if (gpu->ib) twd_gfx_buffer_destroy(gpu->ib);
     memset(gpu, 0, sizeof(*gpu));
@@ -650,24 +980,7 @@ static void dm_project_vertex(
     *out_vz = vz;
     *out_sx = cx + vx * proj;
     *out_sy = cy - vy * proj;
-    if (stride >= 32u) {
-        *out_u = dm_rd_f32(vp + 24u);
-        *out_v = dm_rd_f32(vp + 28u);
-    } else if (stride >= 20u) {
-        *out_u = dm_rd_f32(vp + 12u);
-        *out_v = dm_rd_f32(vp + 16u);
-    } else {
-        *out_u = 0.0f;
-        *out_v = 0.0f;
-    }
-}
-
-static uint32_t dm_read_index(const twd_d3dmesh_t *mesh, uint32_t elem, uint32_t vcnt) {
-    size_t ioff = (size_t)elem * (size_t)mesh->index_stride;
-    uint32_t idx = (mesh->index_stride == 2u)
-        ? (uint32_t)dm_rd_u16(mesh->index_data + ioff)
-        : dm_rd_u32(mesh->index_data + ioff);
-    return (idx < vcnt) ? idx : 0u;
+    dm_read_uv(vp, stride, out_u, out_v);
 }
 
 int twd_d3dmesh_draw_wire(
@@ -789,6 +1102,7 @@ int twd_d3dmesh_draw_shaded(
 
 typedef struct dm_cam_vert {
     float wx, wy, wz;
+    float wnx, wny, wnz;
     float cx, cy, cz;
     float u, v;
 } dm_cam_vert_t;
@@ -813,6 +1127,9 @@ static int dm_clip_near_z(const dm_cam_vert_t in_v[3], float near_z, dm_cam_vert
             m.wx = a->wx + (b->wx - a->wx) * t;
             m.wy = a->wy + (b->wy - a->wy) * t;
             m.wz = a->wz + (b->wz - a->wz) * t;
+            m.wnx = a->wnx + (b->wnx - a->wnx) * t;
+            m.wny = a->wny + (b->wny - a->wny) * t;
+            m.wnz = a->wnz + (b->wnz - a->wnz) * t;
             m.cx = a->cx + (b->cx - a->cx) * t;
             m.cy = a->cy + (b->cy - a->cy) * t;
             m.cz = near_z;
@@ -828,6 +1145,7 @@ typedef struct dm_cam_draw_ctx {
     twd_gfx_device_t *dev;
     const twd_d3dmesh_t *mesh;
     const twd_gfx_texture_t *btex;
+    const twd_gfx_scene_env_t *env;
     const float *cp;
     const float *op;
     const float *os;
@@ -837,10 +1155,41 @@ typedef struct dm_cam_draw_ctx {
     float ux, uy, uz;
     float fx, fy, fz;
     float hbw, hbh, focal;
+    float near_z, far_z;
     uint32_t bb_w, bb_h;
     uint32_t vcnt;
     const uint8_t *base_rgba;
+    const float *skinned_xyz;
+    const float *skinned_nrm;
 } dm_cam_draw_ctx_t;
+
+static void dm_quat_rotate_vec3(
+    float qx, float qy, float qz, float qw, float v[3]) {
+    float tx = 2.0f * (qy * v[2] - qz * v[1]);
+    float ty = 2.0f * (qz * v[0] - qx * v[2]);
+    float tz = 2.0f * (qx * v[1] - qy * v[0]);
+    float rx_v = v[0] + qw * tx + (qy * tz - qz * ty);
+    float ry_v = v[1] + qw * ty + (qz * tx - qx * tz);
+    float rz_v = v[2] + qw * tz + (qx * ty - qy * tx);
+    v[0] = rx_v;
+    v[1] = ry_v;
+    v[2] = rz_v;
+}
+
+static const twd_gfx_texture_t *dm_pick_batch_tex(
+    const twd_gfx_texture_t *const *batch_textures,
+    uint32_t batch_texture_count,
+    uint32_t bi,
+    int32_t material_index) {
+    if (!batch_textures || batch_texture_count == 0u) return NULL;
+    const twd_gfx_texture_t *btex = batch_textures[0];
+    if (batch_texture_count > 1u) {
+        uint32_t mi = (material_index >= 0) ? (uint32_t)material_index : bi;
+        if (mi < batch_texture_count && batch_textures[mi]) btex = batch_textures[mi];
+        else if (bi < batch_texture_count && batch_textures[bi]) btex = batch_textures[bi];
+    }
+    return btex;
+}
 
 static void dm_draw_cam_tri_range(const dm_cam_draw_ctx_t *ctx, uint32_t start_tri, uint32_t end_tri) {
     const twd_d3dmesh_t *mesh = ctx->mesh;
@@ -849,23 +1198,33 @@ static void dm_draw_cam_tri_range(const dm_cam_draw_ctx_t *ctx, uint32_t start_t
         for (int k = 0; k < 3; ++k) {
             uint32_t idx = dm_read_index(mesh, t * 3u + (uint32_t)k, ctx->vcnt);
             const uint8_t *vp = mesh->vertex_data + (size_t)idx * (size_t)mesh->vertex_stride;
-            float lx = dm_rd_f32(vp + 0u) * ctx->os[0];
-            float ly = dm_rd_f32(vp + 4u) * ctx->os[1];
-            float lz = dm_rd_f32(vp + 8u) * ctx->os[2];
-            if (ctx->has_quat) {
-                float tx = 2.0f * (ctx->qy * lz - ctx->qz * ly);
-                float ty = 2.0f * (ctx->qz * lx - ctx->qx * lz);
-                float tz = 2.0f * (ctx->qx * ly - ctx->qy * lx);
-                float vx_r = lx + ctx->qw * tx + (ctx->qy * tz - ctx->qz * ty);
-                float vy_r = ly + ctx->qw * ty + (ctx->qz * tx - ctx->qx * tz);
-                float vz_r = lz + ctx->qw * tz + (ctx->qx * ty - ctx->qy * tx);
-                lx = vx_r;
-                ly = vy_r;
-                lz = vz_r;
+            float lpos[3];
+            if (ctx->skinned_xyz) {
+                const float *sp = ctx->skinned_xyz + (size_t)idx * 3u;
+                lpos[0] = sp[0] * ctx->os[0];
+                lpos[1] = sp[1] * ctx->os[1];
+                lpos[2] = sp[2] * ctx->os[2];
+            } else {
+                lpos[0] = dm_rd_f32(vp + 0u) * ctx->os[0];
+                lpos[1] = dm_rd_f32(vp + 4u) * ctx->os[1];
+                lpos[2] = dm_rd_f32(vp + 8u) * ctx->os[2];
             }
-            float wx = lx + ctx->op[0];
-            float wy = ly + ctx->op[1];
-            float wz = lz + ctx->op[2];
+            if (ctx->has_quat) {
+                dm_quat_rotate_vec3(ctx->qx, ctx->qy, ctx->qz, ctx->qw, lpos);
+            }
+            if (ctx->skinned_nrm) {
+                const float *sn = ctx->skinned_nrm + (size_t)idx * 3u;
+                raw_v[k].wnx = sn[0];
+                raw_v[k].wny = sn[1];
+                raw_v[k].wnz = sn[2];
+            } else {
+                raw_v[k].wnx = 0.0f;
+                raw_v[k].wny = 1.0f;
+                raw_v[k].wnz = 0.0f;
+            }
+            float wx = lpos[0] + ctx->op[0];
+            float wy = lpos[1] + ctx->op[1];
+            float wz = lpos[2] + ctx->op[2];
             float dx = wx - ctx->cp[0], dy = wy - ctx->cp[1], dz = wz - ctx->cp[2];
             raw_v[k].wx = wx;
             raw_v[k].wy = wy;
@@ -873,29 +1232,23 @@ static void dm_draw_cam_tri_range(const dm_cam_draw_ctx_t *ctx, uint32_t start_t
             raw_v[k].cx = dx * ctx->rx + dy * ctx->ry + dz * ctx->rz;
             raw_v[k].cy = dx * ctx->ux + dy * ctx->uy + dz * ctx->uz;
             raw_v[k].cz = dx * ctx->fx + dy * ctx->fy + dz * ctx->fz;
-            if (mesh->vertex_stride >= 32u) {
-                raw_v[k].u = dm_rd_f32(vp + 24u);
-                raw_v[k].v = dm_rd_f32(vp + 28u);
-            } else if (mesh->vertex_stride >= 20u) {
-                raw_v[k].u = dm_rd_f32(vp + 12u);
-                raw_v[k].v = dm_rd_f32(vp + 16u);
-            } else {
-                raw_v[k].u = 0.0f;
-                raw_v[k].v = 0.0f;
-            }
+            dm_read_uv(vp, mesh->vertex_stride, &raw_v[k].u, &raw_v[k].v);
         }
 
         dm_cam_vert_t clipped[4];
         int ccnt = 0;
-        if (raw_v[0].cz >= 0.08f && raw_v[1].cz >= 0.08f && raw_v[2].cz >= 0.08f) {
+        if (raw_v[0].cz >= ctx->near_z && raw_v[1].cz >= ctx->near_z && raw_v[2].cz >= ctx->near_z) {
+            if (raw_v[0].cz > ctx->far_z && raw_v[1].cz > ctx->far_z && raw_v[2].cz > ctx->far_z) {
+                continue;
+            }
             clipped[0] = raw_v[0];
             clipped[1] = raw_v[1];
             clipped[2] = raw_v[2];
             ccnt = 3;
-        } else if (raw_v[0].cz < 0.08f && raw_v[1].cz < 0.08f && raw_v[2].cz < 0.08f) {
+        } else if (raw_v[0].cz < ctx->near_z && raw_v[1].cz < ctx->near_z && raw_v[2].cz < ctx->near_z) {
             continue;
         } else {
-            ccnt = dm_clip_near_z(raw_v, 0.08f, clipped);
+            ccnt = dm_clip_near_z(raw_v, ctx->near_z, clipped);
             if (ccnt < 3) continue;
         }
 
@@ -921,15 +1274,149 @@ static void dm_draw_cam_tri_range(const dm_cam_draw_ctx_t *ctx, uint32_t start_t
                 (tv[0].y > (float)ctx->bb_h + 64.0f && tv[1].y > (float)ctx->bb_h + 64.0f && tv[2].y > (float)ctx->bb_h + 64.0f)) {
                 continue;
             }
-            dm_shade_triangle(vx, vy, vz, ctx->base_rgba, tv);
+            if (ctx->skinned_nrm) {
+                for (int k = 0; k < 3; ++k) {
+                    float vn[3];
+                    vn[0] = tri_pts[k]->wnx;
+                    vn[1] = tri_pts[k]->wny;
+                    vn[2] = tri_pts[k]->wnz;
+                    dm_norm3(vn);
+                    dm_eval_scene_color_fog(ctx->env, vn[0], vn[1], vn[2], tv[k].z, ctx->base_rgba, tv[k].rgba);
+                }
+            } else {
+                float fn[3];
+                fn[0] = (vy[1] - vy[0]) * (vz[2] - vz[0]) - (vz[1] - vz[0]) * (vy[2] - vy[0]);
+                fn[1] = (vz[1] - vz[0]) * (vx[2] - vx[0]) - (vx[1] - vx[0]) * (vz[2] - vz[0]);
+                fn[2] = (vx[1] - vx[0]) * (vy[2] - vy[0]) - (vy[1] - vy[0]) * (vx[2] - vx[0]);
+                dm_norm3(fn);
+                for (int k = 0; k < 3; ++k) {
+                    dm_eval_scene_color_fog(ctx->env, fn[0], fn[1], fn[2], tv[k].z, ctx->base_rgba, tv[k].rgba);
+                }
+            }
             (void)twd_gfx_draw_triangle_z(ctx->dev, ctx->btex, tv);
         }
     }
 }
 
-int twd_d3dmesh_draw_camera_xform(
+void twd_d3dmesh_build_skin_palette(
+    const twd_d3dmesh_t *mesh,
+    const twd_skeleton_t *skl,
+    const float *bone_world_mats,
+    float *out_palette_mats) {
+    if (!mesh || !out_palette_mats || mesh->bone_count == 0u) return;
+    for (uint32_t bi = 0u; bi < mesh->bone_count; ++bi) {
+        float *dst = out_palette_mats + (size_t)bi * 16u;
+        memset(dst, 0, sizeof(float) * 16u);
+        dst[0] = 1.0f; dst[5] = 1.0f; dst[10] = 1.0f; dst[15] = 1.0f;
+        if (!skl || !bone_world_mats || !skl->inv_bind_mats || !mesh->bone_crcs) continue;
+        int si = twd_skeleton_find_bone(skl, mesh->bone_crcs[bi]);
+        if (si < 0 || (uint32_t)si >= skl->bone_count) continue;
+        const float *w = bone_world_mats + (size_t)si * 16u;
+        const float *ib = skl->inv_bind_mats + (size_t)si * 16u;
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                dst[r * 4 + c] =
+                    w[r * 4 + 0] * ib[0 * 4 + c] +
+                    w[r * 4 + 1] * ib[1 * 4 + c] +
+                    w[r * 4 + 2] * ib[2 * 4 + c] +
+                    w[r * 4 + 3] * ib[3 * 4 + c];
+            }
+        }
+    }
+}
+
+static void dm_build_model_and_normal_mats(
+    const float op[3], const float os[3],
+    float qx, float qy, float qz, float qw, int has_quat,
+    float model_col[16], float nrm_col[16]) {
+    float r00 = 1.0f, r01 = 0.0f, r02 = 0.0f;
+    float r10 = 0.0f, r11 = 1.0f, r12 = 0.0f;
+    float r20 = 0.0f, r21 = 0.0f, r22 = 1.0f;
+    if (has_quat) {
+        float xx = qx * qx, yy = qy * qy, zz = qz * qz;
+        float xy = qx * qy, xz = qx * qz, yz = qy * qz;
+        float wx = qw * qx, wy = qw * qy, wz = qw * qz;
+        r00 = 1.0f - 2.0f * (yy + zz); r01 = 2.0f * (xy - wz);        r02 = 2.0f * (xz + wy);
+        r10 = 2.0f * (xy + wz);        r11 = 1.0f - 2.0f * (xx + zz); r12 = 2.0f * (yz - wx);
+        r20 = 2.0f * (xz - wy);        r21 = 2.0f * (yz + wx);        r22 = 1.0f - 2.0f * (xx + yy);
+    }
+    memset(model_col, 0, 16u * sizeof(float));
+    model_col[0]  = r00 * os[0]; model_col[1]  = r10 * os[0]; model_col[2]  = r20 * os[0];
+    model_col[4]  = r01 * os[1]; model_col[5]  = r11 * os[1]; model_col[6]  = r21 * os[1];
+    model_col[8]  = r02 * os[2]; model_col[9]  = r12 * os[2]; model_col[10] = r22 * os[2];
+    model_col[12] = op[0];       model_col[13] = op[1];       model_col[14] = op[2];
+    model_col[15] = 1.0f;
+
+    float isx = (fabsf(os[0]) > 1e-6f) ? (1.0f / os[0]) : 1.0f;
+    float isy = (fabsf(os[1]) > 1e-6f) ? (1.0f / os[1]) : 1.0f;
+    float isz = (fabsf(os[2]) > 1e-6f) ? (1.0f / os[2]) : 1.0f;
+    memset(nrm_col, 0, 16u * sizeof(float));
+    nrm_col[0] = r00 * isx; nrm_col[1] = r10 * isx; nrm_col[2]  = r20 * isx;
+    nrm_col[4] = r01 * isy; nrm_col[5] = r11 * isy; nrm_col[6]  = r21 * isy;
+    nrm_col[8] = r02 * isz; nrm_col[9] = r12 * isz; nrm_col[10] = r22 * isz;
+    nrm_col[15] = 1.0f;
+}
+
+static void dm_build_view_proj_mat(
+    const float cp[3],
+    float rx, float ry, float rz,
+    float ux, float uy, float uz,
+    float fx, float fy, float fz,
+    float hbw, float hbh, float focal,
+    float near_z, float far_z,
+    float vp_col[16]) {
+    float sx = (hbw > 1e-6f) ? (focal / hbw) : 1.0f;
+    float sy = (hbh > 1e-6f) ? (focal / hbh) : 1.0f;
+    if (near_z <= 0.005f) near_z = 0.08f;
+    if (far_z <= near_z + 1.0f) far_z = 2000.0f;
+    float a = (far_z + near_z) / (far_z - near_z);
+    float b = (-2.0f * far_z * near_z) / (far_z - near_z);
+    float dot_r = rx * cp[0] + ry * cp[1] + rz * cp[2];
+    float dot_u = ux * cp[0] + uy * cp[1] + uz * cp[2];
+    float dot_f = fx * cp[0] + fy * cp[1] + fz * cp[2];
+
+    /* Column-major 4x4 matrix */
+    vp_col[0]  = sx * rx; vp_col[1]  = sy * ux; vp_col[2]  = a * fx; vp_col[3]  = fx;
+    vp_col[4]  = sx * ry; vp_col[5]  = sy * uy; vp_col[6]  = a * fy; vp_col[7]  = fy;
+    vp_col[8]  = sx * rz; vp_col[9]  = sy * uz; vp_col[10] = a * fz; vp_col[11] = fz;
+    vp_col[12] = -sx * dot_r;
+    vp_col[13] = -sy * dot_u;
+    vp_col[14] = b - a * dot_f;
+    vp_col[15] = -dot_f;
+}
+
+static void dm_pick_batch_mat_maps(
+    const twd_d3dmesh_mat_maps_t *mat_maps,
+    uint32_t mat_map_count,
+    const twd_gfx_texture_t *const *batch_textures,
+    uint32_t batch_texture_count,
+    uint32_t bi,
+    int32_t material_index,
+    twd_d3dmesh_mat_maps_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (mat_maps && mat_map_count > 0u) {
+        uint32_t mi = (material_index >= 0) ? (uint32_t)material_index : bi;
+        if (mi < mat_map_count) *out = mat_maps[mi];
+        else if (bi < mat_map_count) *out = mat_maps[bi];
+        else *out = mat_maps[0];
+        if (!out->diffuse) out->diffuse = mat_maps[0].diffuse;
+        return;
+    }
+    out->diffuse = dm_pick_batch_tex(batch_textures, batch_texture_count, bi, material_index);
+}
+
+static int dm_batch_matches_pass(uint32_t render_pass, uint32_t blend_mode) {
+    if (render_pass == TWD_PASS_OPAQUE) return blend_mode != TWD_BLEND_TRANSLUCENT;
+    if (render_pass == TWD_PASS_TRANSLUCENT) return blend_mode == TWD_BLEND_TRANSLUCENT;
+    return 1;
+}
+
+static int dm_draw_camera_gpu_internal(
     twd_gfx_device_t *dev,
     const twd_d3dmesh_t *mesh,
+    const twd_d3dmesh_gpu_t *gpu_or_null,
+    const twd_d3dmesh_mat_maps_t *mat_maps,
+    uint32_t mat_map_count,
     const twd_gfx_texture_t *const *batch_textures,
     uint32_t batch_texture_count,
     const float cam_pos[3],
@@ -939,13 +1426,19 @@ int twd_d3dmesh_draw_camera_xform(
     const float obj_pos[3],
     const float obj_quat_or_null[4],
     const float obj_scale[3],
+    const float *skin_palette_or_null,
+    uint32_t skin_bone_count,
     const uint8_t rgba[4]) {
     if (!dev || !mesh || !mesh->vertex_data || mesh->vertex_stride < 12u ||
         !mesh->index_data || (mesh->index_stride != 2u && mesh->index_stride != 4u)) {
         return -1;
     }
-    uint32_t bb_w = 0u, bb_h = 0u;
-    if (!twd_gfx_backbuffer_data(dev, &bb_w, &bb_h, NULL) || bb_w == 0u || bb_h == 0u) return -1;
+    twd_gfx_stats_t gstats;
+    memset(&gstats, 0, sizeof(gstats));
+    twd_gfx_get_stats(dev, &gstats);
+    uint32_t bb_w = gstats.width;
+    uint32_t bb_h = gstats.height;
+    if (bb_w == 0u || bb_h == 0u) return -1;
     uint32_t vcnt = (uint32_t)(mesh->vertex_bytes / mesh->vertex_stride);
     uint32_t icnt = mesh->index_count;
     if (vcnt == 0u || icnt < 3u) return -1;
@@ -958,6 +1451,9 @@ int twd_d3dmesh_draw_camera_xform(
     const float *op = obj_pos ? obj_pos : k_def_pos;
     const float *os = obj_scale ? obj_scale : k_def_sc;
     const uint8_t *base_rgba = rgba ? rgba : k_def_rgba;
+
+    int use_skin = (skin_palette_or_null && skin_bone_count > 0u &&
+                    mesh->bone_count > 0u && mesh->blend_indices && mesh->blend_weights) ? 1 : 0;
 
     float qx = 0.0f, qy = 0.0f, qz = 0.0f, qw = 1.0f;
     int has_quat = 0;
@@ -990,31 +1486,30 @@ int twd_d3dmesh_draw_camera_xform(
     float hbw = (float)bb_w * 0.5f;
     float hbh = (float)bb_h * 0.5f;
 
-    if (mesh->bsphere_xyzr[3] > 0.0f) {
-        float bx = mesh->bsphere_xyzr[0] * os[0];
-        float by = mesh->bsphere_xyzr[1] * os[1];
-        float bz = mesh->bsphere_xyzr[2] * os[2];
+    twd_gfx_scene_env_t scene_env;
+    twd_gfx_get_scene_env(dev, &scene_env);
+    float near_z = (scene_env.near_clip > 0.005f && scene_env.near_clip < 50.0f) ? scene_env.near_clip : 0.08f;
+    float far_z = (scene_env.far_clip > near_z + 1.0f) ? scene_env.far_clip : 2000.0f;
+
+    if (!scene_env.unlit && mesh->bsphere_xyzr[3] > 0.0f) {
+        float bpos[3];
+        bpos[0] = mesh->bsphere_xyzr[0] * os[0];
+        bpos[1] = mesh->bsphere_xyzr[1] * os[1];
+        bpos[2] = mesh->bsphere_xyzr[2] * os[2];
         if (has_quat) {
-            float tx = 2.0f * (qy * bz - qz * by);
-            float ty = 2.0f * (qz * bx - qx * bz);
-            float tz = 2.0f * (qx * by - qy * bx);
-            float rx_b = bx + qw * tx + (qy * tz - qz * ty);
-            float ry_b = by + qw * ty + (qz * tx - qx * tz);
-            float rz_b = bz + qw * tz + (qx * ty - qy * tx);
-            bx = rx_b;
-            by = ry_b;
-            bz = rz_b;
+            dm_quat_rotate_vec3(qx, qy, qz, qw, bpos);
         }
-        float bdx = (bx + op[0]) - cp[0];
-        float bdy = (by + op[1]) - cp[1];
-        float bdz = (bz + op[2]) - cp[2];
+        float bdx = (bpos[0] + op[0]) - cp[0];
+        float bdy = (bpos[1] + op[1]) - cp[1];
+        float bdz = (bpos[2] + op[2]) - cp[2];
         float bcz = bdx * fx + bdy * fy + bdz * fz;
         float max_s = fabsf(os[0]);
         if (fabsf(os[1]) > max_s) max_s = fabsf(os[1]);
         if (fabsf(os[2]) > max_s) max_s = fabsf(os[2]);
         float br = mesh->bsphere_xyzr[3] * max_s;
-        if (bcz + br < 0.08f) return 0;
-        if (bcz > br + 0.08f) {
+        if (use_skin) br = br * 2.0f + 2.0f;
+        if (bcz + br < near_z || bcz - br > far_z) return 0;
+        if (bcz > br + near_z) {
             float bcx = bdx * rx + bdy * ry + bdz * rz;
             float bcy = bdx * ux + bdy * uy + bdz * uz;
             float tan_x = hbw / focal;
@@ -1028,10 +1523,170 @@ int twd_d3dmesh_draw_camera_xform(
         }
     }
 
+    if (gpu_or_null && gpu_or_null->vb3d && gpu_or_null->ib &&
+        twd_gfx_has_hw_mesh3d(dev) &&
+        (!use_skin || skin_bone_count <= TWD_SKEL_MAX_BONES)) {
+        float model_col[16], nrm_col[16], vp_col[16];
+        dm_build_model_and_normal_mats(op, os, qx, qy, qz, qw, has_quat, model_col, nrm_col);
+        dm_build_view_proj_mat(cp, rx, ry, rz, ux, uy, uz, fx, fy, fz, hbw, hbh, focal, near_z, far_z, vp_col);
+
+        twd_gfx_mesh3d_batch_t stack_b[64];
+        twd_gfx_mesh3d_batch_t *heap_b = NULL;
+        twd_gfx_mesh3d_batch_t *blist = stack_b;
+        uint32_t bcnt = 0u;
+        int has_batches = (mesh->batches && mesh->batch_count > 0u) ? 1 : 0;
+        if (has_batches) {
+            if (mesh->batch_count > 64u) {
+                heap_b = (twd_gfx_mesh3d_batch_t *)calloc(mesh->batch_count, sizeof(*heap_b));
+                if (heap_b) blist = heap_b;
+            }
+            uint32_t max_b = heap_b ? mesh->batch_count : (mesh->batch_count < 64u ? mesh->batch_count : 64u);
+            for (uint32_t bi = 0u; bi < max_b; ++bi) {
+                const twd_d3dmesh_batch_t *b = &mesh->batches[bi];
+                uint32_t blen = b->num_indices ? b->num_indices : (b->num_primitives * 3u);
+                if (b->start_index >= icnt || blen == 0u) continue;
+                if (blen > icnt - b->start_index) blen = icnt - b->start_index;
+                if (blen < 3u) continue;
+                twd_d3dmesh_mat_maps_t maps;
+                dm_pick_batch_mat_maps(
+                    mat_maps, mat_map_count, batch_textures, batch_texture_count,
+                    bi, b->material_index, &maps);
+                uint32_t bm = maps.diffuse ? twd_gfx_texture_get_alpha_class(maps.diffuse) : TWD_BLEND_OPAQUE;
+                if (!dm_batch_matches_pass(scene_env.render_pass, bm)) continue;
+                blist[bcnt].start_index = b->start_index;
+                blist[bcnt].index_count = blen;
+                blist[bcnt].tex_or_null = maps.diffuse;
+                blist[bcnt].normal_tex_or_null = maps.normal;
+                blist[bcnt].ink_tex_or_null = maps.ink;
+                blist[bcnt].detail_tex_or_null = maps.detail;
+                blist[bcnt].blend_mode = bm;
+                bcnt++;
+            }
+        } else {
+            twd_d3dmesh_mat_maps_t maps;
+            dm_pick_batch_mat_maps(
+                mat_maps, mat_map_count, batch_textures, batch_texture_count, 0u, 0, &maps);
+            uint32_t bm = maps.diffuse ? twd_gfx_texture_get_alpha_class(maps.diffuse) : TWD_BLEND_OPAQUE;
+            if (dm_batch_matches_pass(scene_env.render_pass, bm)) {
+                blist[0].start_index = 0u;
+                blist[0].index_count = icnt;
+                blist[0].tex_or_null = maps.diffuse;
+                blist[0].normal_tex_or_null = maps.normal;
+                blist[0].ink_tex_or_null = maps.ink;
+                blist[0].detail_tex_or_null = maps.detail;
+                blist[0].blend_mode = bm;
+                bcnt = 1u;
+            }
+        }
+        if (bcnt == 0u) {
+            free(heap_b);
+            return 0;
+        }
+        int hw_rc = twd_gfx_draw_mesh3d_batches(
+            dev, gpu_or_null->vb3d, gpu_or_null->ib, mesh->index_stride,
+            blist, bcnt, model_col, nrm_col, vp_col,
+            use_skin ? skin_palette_or_null : NULL,
+            use_skin ? skin_bone_count : 0u, base_rgba);
+        free(heap_b);
+        if (hw_rc == 0) return 0;
+    }
+
+    if (!twd_gfx_backbuffer_data(dev, NULL, NULL, NULL)) return -1;
+
+    float *skinned_xyz = NULL;
+    float *skinned_nrm = NULL;
+    if (use_skin) {
+        skinned_xyz = (float *)malloc((size_t)vcnt * 3u * sizeof(float));
+    }
+    if (mesh->normals) {
+        skinned_nrm = (float *)malloc((size_t)vcnt * 3u * sizeof(float));
+    }
+    float isx = (fabsf(os[0]) > 1e-6f) ? (1.0f / os[0]) : 1.0f;
+    float isy = (fabsf(os[1]) > 1e-6f) ? (1.0f / os[1]) : 1.0f;
+    float isz = (fabsf(os[2]) > 1e-6f) ? (1.0f / os[2]) : 1.0f;
+
+    if (skinned_xyz || skinned_nrm) {
+        for (uint32_t vi = 0u; vi < vcnt; ++vi) {
+            const uint8_t *vp = mesh->vertex_data + (size_t)vi * (size_t)mesh->vertex_stride;
+            float bx = dm_rd_f32(vp + 0u);
+            float by = dm_rd_f32(vp + 4u);
+            float bz = dm_rd_f32(vp + 8u);
+            float nvec[3] = {0.0f, 1.0f, 0.0f};
+            if (skinned_nrm) {
+                nvec[0] = (float)mesh->normals[(size_t)vi * 4u + 0u] / 127.0f;
+                nvec[1] = (float)mesh->normals[(size_t)vi * 4u + 1u] / 127.0f;
+                nvec[2] = (float)mesh->normals[(size_t)vi * 4u + 2u] / 127.0f;
+                dm_norm3(nvec);
+            }
+            if (use_skin && skinned_xyz) {
+                const uint8_t *bi = &mesh->blend_indices[(size_t)vi * 4u];
+                float w[4];
+                dm_unpack_blend_weights(mesh->blend_weights[vi], w);
+
+                float acc_x = 0.0f, acc_y = 0.0f, acc_z = 0.0f, wsum = 0.0f;
+                float n_x = 0.0f, n_y = 0.0f, n_z = 0.0f;
+                for (int k = 0; k < 4; ++k) {
+                    if (w[k] <= 1e-6f) continue;
+                    uint32_t bone_i = bi[k];
+                    if (bone_i < skin_bone_count) {
+                        const float *m = skin_palette_or_null + (size_t)bone_i * 16u;
+                        acc_x += w[k] * (m[0] * bx + m[1] * by + m[2] * bz + m[3]);
+                        acc_y += w[k] * (m[4] * bx + m[5] * by + m[6] * bz + m[7]);
+                        acc_z += w[k] * (m[8] * bx + m[9] * by + m[10] * bz + m[11]);
+                        if (skinned_nrm) {
+                            n_x += w[k] * (m[0] * nvec[0] + m[1] * nvec[1] + m[2] * nvec[2]);
+                            n_y += w[k] * (m[4] * nvec[0] + m[5] * nvec[1] + m[6] * nvec[2]);
+                            n_z += w[k] * (m[8] * nvec[0] + m[9] * nvec[1] + m[10] * nvec[2]);
+                        }
+                    } else {
+                        acc_x += w[k] * bx;
+                        acc_y += w[k] * by;
+                        acc_z += w[k] * bz;
+                        if (skinned_nrm) {
+                            n_x += w[k] * nvec[0];
+                            n_y += w[k] * nvec[1];
+                            n_z += w[k] * nvec[2];
+                        }
+                    }
+                    wsum += w[k];
+                }
+                if (wsum > 1e-5f) {
+                    if (fabsf(wsum - 1.0f) > 1e-4f) {
+                        float inv_w = 1.0f / wsum;
+                        acc_x *= inv_w; acc_y *= inv_w; acc_z *= inv_w;
+                    }
+                    skinned_xyz[(size_t)vi * 3u + 0u] = acc_x;
+                    skinned_xyz[(size_t)vi * 3u + 1u] = acc_y;
+                    skinned_xyz[(size_t)vi * 3u + 2u] = acc_z;
+                    if (skinned_nrm) {
+                        nvec[0] = n_x; nvec[1] = n_y; nvec[2] = n_z;
+                    }
+                } else {
+                    skinned_xyz[(size_t)vi * 3u + 0u] = bx;
+                    skinned_xyz[(size_t)vi * 3u + 1u] = by;
+                    skinned_xyz[(size_t)vi * 3u + 2u] = bz;
+                }
+            }
+            if (skinned_nrm) {
+                nvec[0] *= isx;
+                nvec[1] *= isy;
+                nvec[2] *= isz;
+                if (has_quat) {
+                    dm_quat_rotate_vec3(qx, qy, qz, qw, nvec);
+                }
+                dm_norm3(nvec);
+                skinned_nrm[(size_t)vi * 3u + 0u] = nvec[0];
+                skinned_nrm[(size_t)vi * 3u + 1u] = nvec[1];
+                skinned_nrm[(size_t)vi * 3u + 2u] = nvec[2];
+            }
+        }
+    }
+
     dm_cam_draw_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.dev = dev;
     ctx.mesh = mesh;
+    ctx.env = &scene_env;
     ctx.cp = cp;
     ctx.op = op;
     ctx.os = os;
@@ -1041,13 +1696,15 @@ int twd_d3dmesh_draw_camera_xform(
     ctx.ux = ux; ctx.uy = uy; ctx.uz = uz;
     ctx.fx = fx; ctx.fy = fy; ctx.fz = fz;
     ctx.hbw = hbw; ctx.hbh = hbh; ctx.focal = focal;
+    ctx.near_z = near_z; ctx.far_z = far_z;
     ctx.bb_w = bb_w; ctx.bb_h = bb_h;
     ctx.vcnt = vcnt;
     ctx.base_rgba = base_rgba;
+    ctx.skinned_xyz = skinned_xyz;
+    ctx.skinned_nrm = skinned_nrm;
 
     uint32_t tri_cnt = icnt / 3u;
     if (mesh->batches && mesh->batch_count > 0u) {
-        uint32_t drawn = 0u;
         for (uint32_t bi = 0u; bi < mesh->batch_count; ++bi) {
             const twd_d3dmesh_batch_t *b = &mesh->batches[bi];
             uint32_t blen = b->num_indices ? b->num_indices : (b->num_primitives * 3u);
@@ -1056,22 +1713,118 @@ int twd_d3dmesh_draw_camera_xform(
             if (st_tri >= tri_cnt) continue;
             if (en_tri > tri_cnt) en_tri = tri_cnt;
             if (en_tri <= st_tri) continue;
-            const twd_gfx_texture_t *btex = (batch_textures && batch_texture_count > 0u)
-                ? batch_textures[0] : NULL;
-            if (batch_textures && batch_texture_count > 1u) {
-                uint32_t mi = (b->material_index >= 0) ? (uint32_t)b->material_index : bi;
-                if (mi < batch_texture_count && batch_textures[mi]) btex = batch_textures[mi];
-                else if (bi < batch_texture_count && batch_textures[bi]) btex = batch_textures[bi];
-            }
-            ctx.btex = btex;
+            twd_d3dmesh_mat_maps_t maps;
+            dm_pick_batch_mat_maps(
+                mat_maps, mat_map_count, batch_textures, batch_texture_count,
+                bi, b->material_index, &maps);
+            uint32_t bm = maps.diffuse ? twd_gfx_texture_get_alpha_class(maps.diffuse) : TWD_BLEND_OPAQUE;
+            if (!dm_batch_matches_pass(scene_env.render_pass, bm)) continue;
+            ctx.btex = maps.diffuse;
             dm_draw_cam_tri_range(&ctx, st_tri, en_tri);
-            drawn += (en_tri - st_tri);
         }
-        if (drawn > 0u) return 0;
+        free(skinned_nrm);
+        free(skinned_xyz);
+        return 0;
     }
-    ctx.btex = (batch_textures && batch_texture_count > 0u) ? batch_textures[0] : NULL;
-    dm_draw_cam_tri_range(&ctx, 0u, tri_cnt);
+    {
+        twd_d3dmesh_mat_maps_t maps;
+        dm_pick_batch_mat_maps(
+            mat_maps, mat_map_count, batch_textures, batch_texture_count, 0u, 0, &maps);
+        uint32_t bm = maps.diffuse ? twd_gfx_texture_get_alpha_class(maps.diffuse) : TWD_BLEND_OPAQUE;
+        if (dm_batch_matches_pass(scene_env.render_pass, bm)) {
+            ctx.btex = maps.diffuse;
+            dm_draw_cam_tri_range(&ctx, 0u, tri_cnt);
+        }
+    }
+    free(skinned_nrm);
+    free(skinned_xyz);
     return 0;
+}
+
+int twd_d3dmesh_draw_camera_gpu(
+    twd_gfx_device_t *dev,
+    const twd_d3dmesh_t *mesh,
+    const twd_d3dmesh_gpu_t *gpu_or_null,
+    const twd_gfx_texture_t *const *batch_textures,
+    uint32_t batch_texture_count,
+    const float cam_pos[3],
+    float cam_yaw,
+    float cam_pitch,
+    float fov_deg,
+    const float obj_pos[3],
+    const float obj_quat_or_null[4],
+    const float obj_scale[3],
+    const float *skin_palette_or_null,
+    uint32_t skin_bone_count,
+    const uint8_t rgba[4]) {
+    return dm_draw_camera_gpu_internal(
+        dev, mesh, gpu_or_null, NULL, 0u, batch_textures, batch_texture_count,
+        cam_pos, cam_yaw, cam_pitch, fov_deg, obj_pos, obj_quat_or_null, obj_scale,
+        skin_palette_or_null, skin_bone_count, rgba);
+}
+
+int twd_d3dmesh_draw_camera_gpu_mat(
+    twd_gfx_device_t *dev,
+    const twd_d3dmesh_t *mesh,
+    const twd_d3dmesh_gpu_t *gpu_or_null,
+    const twd_d3dmesh_mat_maps_t *mat_maps,
+    uint32_t mat_map_count,
+    const float cam_pos[3],
+    float cam_yaw,
+    float cam_pitch,
+    float fov_deg,
+    const float obj_pos[3],
+    const float obj_quat_or_null[4],
+    const float obj_scale[3],
+    const float *skin_palette_or_null,
+    uint32_t skin_bone_count,
+    const uint8_t rgba[4]) {
+    return dm_draw_camera_gpu_internal(
+        dev, mesh, gpu_or_null, mat_maps, mat_map_count, NULL, 0u,
+        cam_pos, cam_yaw, cam_pitch, fov_deg, obj_pos, obj_quat_or_null, obj_scale,
+        skin_palette_or_null, skin_bone_count, rgba);
+}
+
+int twd_d3dmesh_draw_camera_skinned(
+    twd_gfx_device_t *dev,
+    const twd_d3dmesh_t *mesh,
+    const twd_gfx_texture_t *const *batch_textures,
+    uint32_t batch_texture_count,
+    const float cam_pos[3],
+    float cam_yaw,
+    float cam_pitch,
+    float fov_deg,
+    const float obj_pos[3],
+    const float obj_quat_or_null[4],
+    const float obj_scale[3],
+    const float *skin_palette_or_null,
+    uint32_t skin_bone_count,
+    const uint8_t rgba[4]) {
+    return twd_d3dmesh_draw_camera_gpu(
+        dev, mesh, NULL, batch_textures, batch_texture_count,
+        cam_pos, cam_yaw, cam_pitch, fov_deg,
+        obj_pos, obj_quat_or_null, obj_scale,
+        skin_palette_or_null, skin_bone_count, rgba);
+}
+
+int twd_d3dmesh_draw_camera_xform(
+    twd_gfx_device_t *dev,
+    const twd_d3dmesh_t *mesh,
+    const twd_gfx_texture_t *const *batch_textures,
+    uint32_t batch_texture_count,
+    const float cam_pos[3],
+    float cam_yaw,
+    float cam_pitch,
+    float fov_deg,
+    const float obj_pos[3],
+    const float obj_quat_or_null[4],
+    const float obj_scale[3],
+    const uint8_t rgba[4]) {
+    return twd_d3dmesh_draw_camera_skinned(
+        dev, mesh, batch_textures, batch_texture_count,
+        cam_pos, cam_yaw, cam_pitch, fov_deg,
+        obj_pos, obj_quat_or_null, obj_scale,
+        NULL, 0u, rgba);
 }
 
 int twd_d3dmesh_draw_camera_multi(

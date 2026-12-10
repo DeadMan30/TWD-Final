@@ -18,6 +18,7 @@ int main(int argc, char **argv) {
     twd_boot_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.preferred_backend = -1;
+    int use_sw = 0;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--game-dir") == 0 && i + 1 < argc) {
@@ -30,10 +31,19 @@ int main(int argc, char **argv) {
             if (parse_u32_arg(argv[++i], &cfg.height) != 0) return 2;
         } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
             if (parse_u32_arg(argv[++i], &cfg.max_frames) != 0) return 2;
+        } else if (strcmp(argv[i], "--scene") == 0 && i + 1 < argc) {
+            cfg.initial_scene = argv[++i];
+        } else if (strcmp(argv[i], "--dump-ppm") == 0 && i + 1 < argc) {
+            cfg.dump_ppm_path = argv[++i];
+        } else if (strcmp(argv[i], "--audit-skel") == 0) {
+            cfg.audit_skeletal = 1;
+        } else if (strcmp(argv[i], "--window") == 0 || strcmp(argv[i], "--gl") == 0) {
+            cfg.preferred_backend = TWD_GFX_BACKEND_GLES3;
         } else if (strcmp(argv[i], "--sw") == 0) {
+            use_sw = 1;
             cfg.preferred_backend = TWD_GFX_BACKEND_NONE;
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            printf("Usage: twd_boot [--game-dir DIR] [--save-dir DIR] [--width W] [--height H] [--frames N] [--sw]\n");
+            printf("Usage: twd_boot [--game-dir DIR] [--save-dir DIR] [--width W] [--height H] [--frames N] [--scene SCENE] [--dump-ppm PATH] [--audit-skel] [--window|--gl] [--sw]\n");
             printf("Optional archive decryption keys are read from TWD_ARCHIVE_KEY or TWD_ARCHIVE_KEY_HEX.\n");
             return 0;
         } else {
@@ -41,6 +51,15 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
+
+#ifdef _WIN32
+    if (cfg.preferred_backend < 0 && !use_sw && cfg.max_frames == 0u &&
+        !cfg.dump_ppm_path && !cfg.audit_skeletal) {
+        cfg.preferred_backend = TWD_GFX_BACKEND_GLES3;
+    }
+#else
+    (void)use_sw;
+#endif
 
     twd_boot_stats_t stats;
     int rc = twd_game_boot_run(&cfg, &stats);

@@ -2,6 +2,21 @@
 #include "twd_game.h"
 
 /*
+ * Original: WalkingDead4.exe @ 0x14034e0a0 (31 bytes)
+ *
+ * Initializes a 128-bit Marsaglia xorshift state to the engine's fixed seed
+ * words and returns the state pointer.
+ */
+TWD_EXPORT
+uint32_t *twd_engine_xorshift128_init(uint32_t state[4]) {
+    state[0] = 0x075bcd15u;
+    state[1] = 0x159a55e5u;
+    state[2] = 0x1f123bb5u;
+    state[3] = 0x05491333u;
+    return state;
+}
+
+/*
  * Original: WalkingDead4.exe @ 0x14034e1e0 (47 bytes, 97 callers)
  *
  * Advances the 4-word (128-bit) Marsaglia xorshift state in place and returns

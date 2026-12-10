@@ -56,12 +56,48 @@ void twd_game_register_hooks(void) {
                       (void *)twd_engine_dlist_remove);
     twd_register_hook(0x1401e60c0ULL, "engine_telemetry_cohort_init",
                       (void *)twd_engine_telemetry_cohort_init);
+    twd_register_hook(0x1402b2c50ULL, "engine_unsigned_diff_clamp",
+                      (void *)twd_engine_unsigned_diff_clamp);
+    twd_register_hook(0x1402c2540ULL, "engine_key_less_lex3",
+                      (void *)twd_engine_key_less_lex3);
+    twd_register_hook(0x14034e0a0ULL, "engine_xorshift128_init",
+                      (void *)twd_engine_xorshift128_init);
     twd_register_hook(0x14034e1e0ULL, "engine_xorshift128_next",
                       (void *)twd_engine_xorshift128_next);
     twd_register_hook(0x14035b640ULL, "engine_rail_sdk_init",
                       (void *)twd_engine_rail_sdk_init);
+    twd_register_hook(0x1403e0c10ULL, "engine_enum_identity_default3",
+                      (void *)twd_engine_enum_identity_default3);
+    twd_register_hook(0x1403f2b20ULL, "engine_flags_or_above_limit",
+                      (void *)twd_engine_flags_or_above_limit);
+    twd_register_hook(0x1404b48c0ULL, "engine_object_set_state_byte",
+                      (void *)twd_engine_object_set_state_byte);
+    twd_register_hook(0x1404c7e70ULL, "engine_mode8_ready_flag",
+                      (void *)twd_engine_mode8_ready_flag);
+    twd_register_hook(0x1404d50d0ULL, "engine_hresult_from_win32",
+                      (void *)twd_engine_hresult_from_win32);
+    twd_register_hook(0x140542280ULL, "engine_enum_remap_3_4_5",
+                      (void *)twd_engine_enum_remap_3_4_5);
+    twd_register_hook(0x1405481d0ULL, "engine_range_select_8_2",
+                      (void *)twd_engine_range_select_8_2);
+    twd_register_hook(0x14054b2a0ULL, "engine_timer_enable",
+                      (void *)twd_engine_timer_enable);
     twd_register_hook(0x14057f750ULL, "engine_pc_shortcut_init",
                       (void *)twd_engine_pc_shortcut_init);
+    twd_register_hook(0x14059c850ULL, "engine_object_update_flag_mask",
+                      (void *)twd_engine_object_update_flag_mask);
+    twd_register_hook(0x1405c38f0ULL, "engine_selector_bit_test",
+                      (void *)twd_engine_selector_bit_test);
+    twd_register_hook(0x1405eb080ULL, "engine_fnv1_hash3",
+                      (void *)twd_engine_fnv1_hash3);
+    twd_register_hook(0x1405edb30ULL, "engine_flag_select_3_4",
+                      (void *)twd_engine_flag_select_3_4);
+    twd_register_hook(0x1405efce0ULL, "engine_sorted_array_contains",
+                      (void *)twd_engine_sorted_array_contains);
+    twd_register_hook(0x1405f4df0ULL, "engine_enum_map_default1",
+                      (void *)twd_engine_enum_map_default1);
+    twd_register_hook(0x14061cab0ULL, "engine_bitset_test",
+                      (void *)twd_engine_bitset_test);
     twd_register_hook(0x140951910ULL, "engine_lua_atpanic",
                       (void *)twd_engine_lua_atpanic);
     twd_register_hook(0x140951950ULL, "engine_lua_absindex",
@@ -88,6 +124,10 @@ void twd_game_register_hooks(void) {
                       (void *)twd_engine_lua_pushthread);
     twd_register_hook(0x140952fa0ULL, "engine_lua_getctx",
                       (void *)twd_engine_lua_getctx);
+    twd_register_hook(0x140958900ULL, "engine_log2_bucket_u32",
+                      (void *)twd_engine_log2_bucket_u32);
+    twd_register_hook(0x140958930ULL, "engine_log2_bucket_expand_u32",
+                      (void *)twd_engine_log2_bucket_expand_u32);
     twd_register_hook(0x140bbb400ULL, "engine_breakpad_http_upload",
                       (void *)twd_engine_breakpad_http_upload);
 }

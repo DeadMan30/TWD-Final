@@ -2,6 +2,8 @@
 #include "twd_runtime.h"
 
 #include <ctype.h>
+#include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -792,8 +794,200 @@ int twd_dlog_parse_memory(const void *data, size_t size, const twd_landb_t *lb, 
     return 0;
 }
 
+typedef struct sc_chore_res_rec {
+    size_t offset;
+    uint64_t res_crc;
+    uint64_t type_crc;
+    float length_sec;
+    int32_t priority;
+    uint32_t flags;
+    float start_time;
+    float end_time;
+} sc_chore_res_rec_t;
+
+typedef struct sc_chore_agent_link {
+    char agent_name[64];
+    uint32_t res_idx;
+} sc_chore_agent_link_t;
+
+static void sc_chore_parse_clips(const uint8_t *cd, size_t limit, size_t start_off, twd_chore_t *out) {
+    if (!cd || !out || start_off + 32u > limit) return;
+
+    size_t link_cap = 256u, link_cnt = 0u;
+    sc_chore_agent_link_t *links = (sc_chore_agent_link_t *)calloc(link_cap, sizeof(*links));
+    if (!links) return;
+
+    /* First find ChoreAgent resource index tables at the tail of the chore payload:
+       [u32 eb == sl + 8][u32 sl][char name[sl]][u32 pad0][u32 span == 8 + nres*4][u32 nres][u32 res_idx[nres]] */
+    size_t first_agent_off = limit;
+    char seen_agents[128][64];
+    uint32_t seen_cnt = 0u;
+    for (size_t p = start_off; p + 24u <= limit; ++p) {
+        uint32_t aeb = sc_rd_u32(cd + p);
+        uint32_t al = sc_rd_u32(cd + p + 4u);
+        if (aeb != al + 8u || al < 2u || al >= 64u || p + 4u + (size_t)aeb + 12u > limit) {
+            continue;
+        }
+        int ascii_ok = 1;
+        for (uint32_t j = 0u; j < al; ++j) {
+            uint8_t ch = cd[p + 8u + j];
+            if (ch < 32u || ch > 126u) { ascii_ok = 0; break; }
+        }
+        if (!ascii_ok) continue;
+
+        size_t aq = p + 4u + (size_t)aeb;
+        uint32_t span = sc_rd_u32(cd + aq);
+        uint32_t nres = sc_rd_u32(cd + aq + 4u);
+        if (nres == 0u || nres > 512u || aq + 8u + (size_t)nres * 4u > limit) continue;
+        if (span != 8u + nres * 4u) continue;
+
+        int idx_ok = 1;
+        for (uint32_t ri = 0u; ri < nres; ++ri) {
+            if (sc_rd_u32(cd + aq + 8u + (size_t)ri * 4u) >= 1024u) {
+                idx_ok = 0;
+                break;
+            }
+        }
+        if (!idx_ok) continue;
+
+        char aname[64];
+        memcpy(aname, cd + p + 8u, al);
+        aname[al] = '\0';
+
+        /* Stop before any secondary cut/actor section if an agent repeats */
+        int repeated = 0;
+        for (uint32_t si = 0u; si < seen_cnt; ++si) {
+            if (sc_str_eq_nocase(seen_agents[si], aname)) {
+                repeated = 1;
+                break;
+            }
+        }
+        if (repeated && first_agent_off < limit) {
+            break;
+        }
+        if (seen_cnt < 128u) {
+            sc_copy_str(seen_agents[seen_cnt++], sizeof(seen_agents[0]), aname);
+        }
+        if (p < first_agent_off) first_agent_off = p;
+
+        for (uint32_t ri = 0u; ri < nres; ++ri) {
+            if (link_cnt >= link_cap) {
+                size_t nc = link_cap * 2u;
+                sc_chore_agent_link_t *nl = (sc_chore_agent_link_t *)realloc(links, nc * sizeof(*links));
+                if (!nl) break;
+                links = nl;
+                link_cap = nc;
+            }
+            sc_copy_str(links[link_cnt].agent_name, sizeof(links[link_cnt].agent_name), aname);
+            links[link_cnt].res_idx = sc_rd_u32(cd + aq + 8u + (size_t)ri * 4u);
+            link_cnt++;
+        }
+        p = aq + 4u + (size_t)span - 1u;
+    }
+
+    size_t res_cap = 256u, res_cnt = 0u;
+    sc_chore_res_rec_t *res = (sc_chore_res_rec_t *)calloc(res_cap, sizeof(*res));
+    if (!res) {
+        free(links);
+        return;
+    }
+
+    size_t res_limit = (first_agent_off < limit) ? first_agent_off : limit;
+    for (size_t k = start_off; k + 32u <= res_limit; ++k) {
+        if (sc_rd_u32(cd + k) != 2u) continue;
+        uint64_t crc = sc_rd_u64(cd + k + 4u);
+        if (crc == 0ULL) continue;
+        uint32_t len_bits = sc_rd_u32(cd + k + 12u);
+        float len = sc_rd_f32(cd + k + 12u);
+        int32_t pri = (int32_t)sc_rd_u32(cd + k + 16u);
+        uint32_t fl = sc_rd_u32(cd + k + 20u);
+        uint32_t nb = sc_rd_u32(cd + k + 24u);
+        if (!(len >= 0.0f && len < 10000.0f)) continue;
+        if (len_bits != 0u && (len_bits & 0x7f800000u) == 0u) continue;
+        if (pri < -10000 || pri > 200000) continue;
+        if (nb != 8u) continue;
+        if (!(fl <= 0x1000u || sc_rd_u32(cd + k + 28u) == 0u)) continue;
+
+        uint64_t type_crc = 0ULL;
+        for (size_t d = 24u; d <= 64u && k + d + 20u <= res_limit; d += 4u) {
+            if (sc_rd_u32(cd + k + d) == 0x14u && sc_rd_u64(cd + k + d + 4u) == crc) {
+                type_crc = sc_rd_u64(cd + k + d + 12u);
+                break;
+            }
+        }
+
+        if (res_cnt >= res_cap) {
+            size_t nc = res_cap * 2u;
+            sc_chore_res_rec_t *nr = (sc_chore_res_rec_t *)realloc(res, nc * sizeof(*res));
+            if (!nr) break;
+            res = nr;
+            res_cap = nc;
+        }
+        res[res_cnt].offset = k;
+        res[res_cnt].res_crc = crc;
+        res[res_cnt].type_crc = type_crc;
+        res[res_cnt].length_sec = len;
+        res[res_cnt].priority = pri;
+        res[res_cnt].flags = fl;
+        res[res_cnt].start_time = 0.0f;
+        res[res_cnt].end_time = len;
+        res_cnt++;
+        k += 28u;
+    }
+
+    for (size_t ri = 0u; ri < res_cnt; ++ri) {
+        size_t rs = res[ri].offset;
+        size_t re = (ri + 1u < res_cnt) ? res[ri + 1u].offset : res_limit;
+        for (size_t x = rs + 28u; x + 16u <= re; ++x) {
+            if (sc_rd_u32(cd + x) == 21u && sc_rd_u32(cd + x + 4u) == 1u) {
+                float f0 = sc_rd_f32(cd + x + 8u);
+                float f1 = sc_rd_f32(cd + x + 12u);
+                if (f0 >= 0.0f && f1 > f0 && f1 <= 36000.0f) {
+                    res[ri].start_time = f0;
+                    res[ri].end_time = f1;
+                }
+            }
+        }
+    }
+
+    /* Emit twd_chore_clip_t for linked animation resources (0x774cfa08ca715d06 = Animation) */
+    size_t clip_cap = 0u;
+    for (size_t li = 0u; li < link_cnt; ++li) {
+        uint32_t ridx = links[li].res_idx;
+        if ((size_t)ridx >= res_cnt) continue;
+        const sc_chore_res_rec_t *r = &res[ridx];
+        if (r->type_crc != 0x774cfa08ca715d06ULL) continue;
+        if (r->length_sec <= 0.0f) continue;
+
+        if (out->clip_count >= clip_cap) {
+            size_t nc = (clip_cap == 0u) ? 32u : (clip_cap * 2u);
+            twd_chore_clip_t *nc_arr = (twd_chore_clip_t *)realloc(out->clips, nc * sizeof(*nc_arr));
+            if (!nc_arr) break;
+            out->clips = nc_arr;
+            clip_cap = nc;
+        }
+        twd_chore_clip_t *cl = &out->clips[out->clip_count++];
+        memset(cl, 0, sizeof(*cl));
+        cl->res_crc = r->res_crc;
+        snprintf(cl->res_name, sizeof(cl->res_name), "crc_%016llx.anm",
+            (unsigned long long)r->res_crc);
+        sc_copy_str(cl->agent_name, sizeof(cl->agent_name), links[li].agent_name);
+        cl->start_time = r->start_time;
+        cl->end_time = (r->end_time > r->start_time) ? r->end_time : (r->start_time + r->length_sec);
+        cl->length_sec = r->length_sec;
+        cl->priority = r->priority;
+        cl->loop = ((cl->end_time - cl->start_time) > (cl->length_sec + 0.05f) ||
+                    (r->flags & 1u) != 0u) ? 1 : 0;
+        cl->enabled = 1;
+    }
+
+    free(res);
+    free(links);
+}
+
 void twd_chore_free(twd_chore_t *ch) {
     if (!ch) return;
+    free(ch->clips);
     memset(ch, 0, sizeof(*ch));
 }
 
@@ -882,7 +1076,56 @@ int twd_chore_parse_memory(const void *data, size_t size, twd_chore_t *out) {
         }
         p += 4u + sl - 1u;
     }
+    if (limit > ms.payload_offset) {
+        size_t scan_off = (pos + 12u <= limit) ? (pos + 12u - ms.payload_offset) : 0u;
+        sc_chore_parse_clips(buf + ms.payload_offset, limit - ms.payload_offset, scan_off, out);
+    }
     return 0;
+}
+
+uint32_t twd_chore_sample_agent_clips(
+    const twd_chore_t *ch,
+    const char *agent_name,
+    float chore_time_sec,
+    twd_chore_active_clip_t *out_clips,
+    uint32_t max_clips) {
+    if (!ch || !agent_name || agent_name[0] == '\0' || !out_clips || max_clips == 0u) return 0u;
+    if (chore_time_sec < 0.0f) chore_time_sec = 0.0f;
+
+    uint32_t cnt = 0u;
+    for (uint32_t i = 0u; i < ch->clip_count; ++i) {
+        const twd_chore_clip_t *cl = &ch->clips[i];
+        if (!cl->enabled || cl->length_sec <= 0.0f) continue;
+        if (!sc_str_eq_nocase(cl->agent_name, agent_name)) continue;
+        if (chore_time_sec < cl->start_time || chore_time_sec > cl->end_time) continue;
+
+        float elapsed = chore_time_sec - cl->start_time;
+        float lt = elapsed;
+        if (cl->loop || (cl->end_time - cl->start_time) > (cl->length_sec + 0.001f)) {
+            lt = fmodf(elapsed, cl->length_sec);
+            if (lt < 0.0f) lt += cl->length_sec;
+        } else if (lt > cl->length_sec) {
+            lt = cl->length_sec;
+        }
+        if (cnt < max_clips) {
+            out_clips[cnt].clip = cl;
+            out_clips[cnt].local_time_sec = lt;
+            out_clips[cnt].weight = 1.0f;
+            cnt++;
+        }
+    }
+
+    /* Sort ascending by priority so lower-priority base tracks evaluate before higher-priority overrides/additives */
+    for (uint32_t i = 1u; i < cnt; ++i) {
+        twd_chore_active_clip_t tmp = out_clips[i];
+        uint32_t j = i;
+        while (j > 0u && out_clips[j - 1u].clip->priority > tmp.clip->priority) {
+            out_clips[j] = out_clips[j - 1u];
+            j--;
+        }
+        out_clips[j] = tmp;
+    }
+    return cnt;
 }
 
 void twd_chore_apply_scene(const twd_chore_t *ch, float time_sec, twd_scene_t *sc) {

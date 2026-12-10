@@ -6,6 +6,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 /* Portable UTF-8 <-> UTF-16 helpers shared identically across all targets. */
 int twd_utf8_to_utf16(const char *src, int src_len, uint16_t *dst, int dst_cap) {
     if (!src) return 0;
@@ -167,6 +174,115 @@ static void ensure_evt_lock(void) {
     }
 }
 
+#ifdef _WIN32
+static LRESULT CALLBACK pal_win32_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    twd_window_t *w = (twd_window_t *)(uintptr_t)GetWindowLongPtrA(hwnd, GWLP_USERDATA);
+    if (msg == WM_NCCREATE) {
+        CREATESTRUCTA *cs = (CREATESTRUCTA *)(uintptr_t)lParam;
+        if (cs && cs->lpCreateParams) {
+            SetWindowLongPtrA(hwnd, GWLP_USERDATA, (LONG_PTR)(uintptr_t)cs->lpCreateParams);
+        }
+        return DefWindowProcA(hwnd, msg, wParam, lParam);
+    }
+    if (!w) {
+        return DefWindowProcA(hwnd, msg, wParam, lParam);
+    }
+    if (msg == WM_CLOSE) {
+        twd_win_event_t ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.kind = TWD_EVT_CLOSE;
+        ev.window_id = (uintptr_t)w;
+        twd_window_push_event(&ev);
+        return 0;
+    }
+    if (msg == WM_DESTROY) {
+        w->native_hwnd = NULL;
+        return 0;
+    }
+    if (msg == WM_SIZE && wParam != SIZE_MINIMIZED) {
+        int nw = (int)(uint16_t)((uintptr_t)lParam & 0xFFFFu);
+        int nh = (int)(uint16_t)(((uintptr_t)lParam >> 16) & 0xFFFFu);
+        if (nw > 0 && nh > 0) {
+            w->width = nw;
+            w->height = nh;
+            twd_win_event_t ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.kind = TWD_EVT_RESIZE;
+            ev.window_id = (uintptr_t)w;
+            ev.param1 = (uint64_t)(uint32_t)nw;
+            ev.param2 = (int64_t)nh;
+            twd_window_push_event(&ev);
+        }
+        return 0;
+    }
+    if (msg == WM_KEYDOWN || msg == WM_KEYUP) {
+        twd_win_event_t ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.kind = TWD_EVT_KEY;
+        ev.window_id = (uintptr_t)w;
+        ev.param1 = (uint64_t)(wParam & 0xFFFFu);
+        ev.param2 = (msg == WM_KEYDOWN) ? 1 : 0;
+        twd_window_push_event(&ev);
+        return 0;
+    }
+    if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP ||
+        (msg == WM_MOUSEMOVE && (wParam & MK_LBUTTON) != 0)) {
+        int32_t px = (int32_t)(int16_t)(uint16_t)((uintptr_t)lParam & 0xFFFFu);
+        int32_t py = (int32_t)(int16_t)(uint16_t)(((uintptr_t)lParam >> 16) & 0xFFFFu);
+        uint32_t act = TWD_TOUCH_MOVE;
+        if (msg == WM_LBUTTONDOWN) {
+            SetCapture(hwnd);
+            act = TWD_TOUCH_DOWN;
+        } else if (msg == WM_LBUTTONUP) {
+            ReleaseCapture();
+            act = TWD_TOUCH_UP;
+        }
+        twd_win_event_t ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.kind = TWD_EVT_POINTER;
+        ev.window_id = (uintptr_t)w;
+        ev.param1 = (uint64_t)act;
+        ev.param2 = (int64_t)(((uint64_t)(uint32_t)px << 32) | (uint64_t)(uint32_t)py);
+        twd_window_push_event(&ev);
+        return 0;
+    }
+    return DefWindowProcA(hwnd, msg, wParam, lParam);
+}
+
+static HWND pal_win32_create_hwnd(twd_window_t *w) {
+    static ATOM s_cls = 0;
+    HINSTANCE hinst = GetModuleHandleA(NULL);
+    if (!s_cls) {
+        WNDCLASSEXA wc;
+        memset(&wc, 0, sizeof(wc));
+        wc.cbSize = (UINT)sizeof(wc);
+        wc.style = CS_OWNDC | CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc = pal_win32_wndproc;
+        wc.hInstance = hinst;
+        wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
+        wc.lpszClassName = "TWD_Final_GL_Window";
+        s_cls = RegisterClassExA(&wc);
+        if (!s_cls && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+            return NULL;
+        }
+    }
+    DWORD wstyle = WS_OVERLAPPEDWINDOW;
+    RECT rc;
+    rc.left = 0;
+    rc.top = 0;
+    rc.right = (LONG)w->width;
+    rc.bottom = (LONG)w->height;
+    AdjustWindowRect(&rc, wstyle, FALSE);
+    int ow = (int)(rc.right - rc.left);
+    int oh = (int)(rc.bottom - rc.top);
+    int wx = (w->x >= 0) ? w->x : CW_USEDEFAULT;
+    int wy = (w->y >= 0) ? w->y : CW_USEDEFAULT;
+    return CreateWindowExA(
+        0u, "TWD_Final_GL_Window", w->title[0] ? w->title : "The Walking Dead: The Final Season",
+        wstyle, wx, wy, ow, oh, NULL, NULL, hinst, w);
+}
+#endif
+
 twd_window_t *twd_window_create(const char *title, int x, int y, int width, int height, uint32_t style) {
     twd_window_t *w = (twd_window_t *)calloc(1, sizeof(*w));
     if (!w) return NULL;
@@ -178,11 +294,26 @@ twd_window_t *twd_window_create(const char *title, int x, int y, int width, int 
     w->style = style;
     w->visible = 0;
     twd_window_set_title(w, title ? title : "The Walking Dead: The Final Season");
+#ifdef _WIN32
+    if ((style & TWD_WINDOW_NATIVE_GL) != 0u) {
+        w->native_hwnd = pal_win32_create_hwnd(w);
+    }
+#endif
     return w;
 }
 
 void twd_window_destroy(twd_window_t *win) {
     if (!twd_window_is_valid(win)) return;
+#ifdef _WIN32
+    if (win->native_hwnd) {
+        HWND hwnd = (HWND)win->native_hwnd;
+        win->native_hwnd = NULL;
+        if (IsWindow(hwnd)) {
+            SetWindowLongPtrA(hwnd, GWLP_USERDATA, 0);
+            DestroyWindow(hwnd);
+        }
+    }
+#endif
     win->magic = 0;
     free(win);
 }
@@ -191,20 +322,50 @@ int twd_window_is_valid(const twd_window_t *win) {
     return (win && win->magic == TWD_WINDOW_MAGIC) ? 1 : 0;
 }
 
+void *twd_window_native_handle(const twd_window_t *win) {
+    if (!twd_window_is_valid(win)) return NULL;
+    return win->native_hwnd;
+}
+
+void twd_window_pump_events(twd_window_t *win) {
+#ifdef _WIN32
+    if (!twd_window_is_valid(win) || !win->native_hwnd) return;
+    MSG msg;
+    while (PeekMessageA(&msg, NULL, 0u, 0u, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageA(&msg);
+    }
+#else
+    (void)win;
+#endif
+}
+
 void twd_window_show(twd_window_t *win, int visible) {
-    if (twd_window_is_valid(win)) win->visible = (visible != 0) ? 1 : 0;
+    if (!twd_window_is_valid(win)) return;
+    win->visible = (visible != 0) ? 1 : 0;
+#ifdef _WIN32
+    if (win->native_hwnd && IsWindow((HWND)win->native_hwnd)) {
+        ShowWindow((HWND)win->native_hwnd, win->visible ? SW_SHOW : SW_HIDE);
+        if (win->visible) UpdateWindow((HWND)win->native_hwnd);
+    }
+#endif
 }
 
 void twd_window_set_title(twd_window_t *win, const char *title) {
     if (!twd_window_is_valid(win)) return;
     if (!title) {
         win->title[0] = '\0';
-        return;
+    } else {
+        size_t n = strlen(title);
+        if (n >= sizeof(win->title)) n = sizeof(win->title) - 1;
+        memcpy(win->title, title, n);
+        win->title[n] = '\0';
     }
-    size_t n = strlen(title);
-    if (n >= sizeof(win->title)) n = sizeof(win->title) - 1;
-    memcpy(win->title, title, n);
-    win->title[n] = '\0';
+#ifdef _WIN32
+    if (win->native_hwnd && IsWindow((HWND)win->native_hwnd)) {
+        SetWindowTextA((HWND)win->native_hwnd, win->title);
+    }
+#endif
 }
 
 int twd_window_get_title(const twd_window_t *win, char *buf, size_t cap) {
@@ -223,6 +384,16 @@ void twd_window_set_rect(twd_window_t *win, int x, int y, int width, int height)
     win->y = y;
     if (width >= 0) win->width = width;
     if (height >= 0) win->height = height;
+#ifdef _WIN32
+    if (win->native_hwnd && IsWindow((HWND)win->native_hwnd)) {
+        RECT rc;
+        rc.left = 0; rc.top = 0;
+        rc.right = (LONG)win->width; rc.bottom = (LONG)win->height;
+        AdjustWindowRect(&rc, (DWORD)GetWindowLongPtrA((HWND)win->native_hwnd, GWL_STYLE), FALSE);
+        MoveWindow((HWND)win->native_hwnd, x, y,
+                   (int)(rc.right - rc.left), (int)(rc.bottom - rc.top), TRUE);
+    }
+#endif
 }
 
 void twd_window_get_client_rect(const twd_window_t *win, int *out_w, int *out_h) {
@@ -231,6 +402,20 @@ void twd_window_get_client_rect(const twd_window_t *win, int *out_w, int *out_h)
         if (out_h) *out_h = 0;
         return;
     }
+#ifdef _WIN32
+    if (win->native_hwnd && IsWindow((HWND)win->native_hwnd)) {
+        RECT rc;
+        if (GetClientRect((HWND)win->native_hwnd, &rc)) {
+            int cw = (int)(rc.right - rc.left);
+            int ch = (int)(rc.bottom - rc.top);
+            if (cw > 0 && ch > 0) {
+                if (out_w) *out_w = cw;
+                if (out_h) *out_h = ch;
+                return;
+            }
+        }
+    }
+#endif
     if (out_w) *out_w = win->width;
     if (out_h) *out_h = win->height;
 }
@@ -294,9 +479,6 @@ typedef struct twd_thread_ctx {
 } twd_thread_ctx_t;
 
 #ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-
 typedef struct win_event_wrap {
     HANDLE h;
 } win_event_wrap_t;

@@ -45,7 +45,7 @@ void twd_engine_refptr_release_vtable(twd_ref_obj_t **slot) {
     *slot = NULL;
     if (obj != NULL) {
 #ifdef _MSC_VER
-        if (_InterlockedDecrement((volatile long *)&obj->refcount) == 0) {
+        if (_InterlockedDecrement((long *)&obj->refcount) == 0) {
 #else
         if (__atomic_sub_fetch(&obj->refcount, 1, __ATOMIC_SEQ_CST) == 0) {
 #endif
@@ -65,7 +65,7 @@ void twd_engine_refptr_detach_dec(twd_ref50_obj_t **slot) {
     *slot = NULL;
     if (obj != NULL) {
 #ifdef _MSC_VER
-        (void)_InterlockedExchangeAdd((volatile long *)&obj->refcount, -1);
+        (void)_InterlockedExchangeAdd((long *)&obj->refcount, -1);
 #else
         __atomic_sub_fetch(&obj->refcount, 1, __ATOMIC_SEQ_CST);
 #endif

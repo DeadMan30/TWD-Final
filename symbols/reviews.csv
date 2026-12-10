@@ -23,7 +23,25 @@ address,name,date,reviewer,verdict,notes
 0x140060410,engine_ptr_array_remove_at,2026-11-27,DeadMan30,approved,Edge-verified (5/5) against WalkingDead4.exe and 100.00% byte-exact under MSVC 14.16.27023
 0x140074930,engine_handle_equals,2026-11-25,DeadMan30,approved,Edge-verified (10/10) and live-recorded replay verified (32/32) against WalkingDead4.exe
 0x1400b1970,engine_dlist_remove,2026-11-25,DeadMan30,approved,Edge-verified (10/10) and live-recorded replay verified (4/4) against WalkingDead4.exe
+0x1402b2c50,engine_unsigned_diff_clamp,2026-12-10,DeadMan30,approved,Edge-verified (17/17) against WalkingDead4.exe and 100.00% byte-exact (32B == 32B) under MSVC 14.16.27023
+0x1402c2540,engine_key_less_lex3,2026-12-11,DeadMan30,approved,Edge-verified (18/18) against WalkingDead4.exe and 100.00% byte-exact (37B == 37B) under MSVC 14.16.27023
+0x14034e0a0,engine_xorshift128_init,2026-12-06,DeadMan30,approved,Edge-verified (8/8) against WalkingDead4.exe and 100.00% byte-exact (31B == 31B) under MSVC 14.16.27023
 0x14034e1e0,engine_xorshift128_next,2026-11-25,DeadMan30,approved,Edge-verified (16/16) and live-recorded replay verified (32/32) against WalkingDead4.exe
+0x1403e0c10,engine_enum_identity_default3,2026-12-10,DeadMan30,approved,Edge-verified (15/15) against WalkingDead4.exe and 100.00% byte-exact (49B == 49B) under MSVC 14.16.27023
+0x1403f2b20,engine_flags_or_above_limit,2026-12-11,DeadMan30,approved,Edge-verified (15/15) against WalkingDead4.exe and 100.00% byte-exact (19B == 19B) under MSVC 14.16.27023
+0x1404b48c0,engine_object_set_state_byte,2026-12-11,DeadMan30,approved,Edge-verified (10/10) against WalkingDead4.exe and 100.00% byte-exact (22B == 22B) under MSVC 14.16.27023
+0x1404c7e70,engine_mode8_ready_flag,2026-12-11,DeadMan30,approved,Edge-verified (15/15) against WalkingDead4.exe and 100.00% byte-exact (53B == 53B) under MSVC 14.16.27023
+0x1404d50d0,engine_hresult_from_win32,2026-12-10,DeadMan30,approved,Edge-verified (13/13) against WalkingDead4.exe and 100.00% byte-exact (16B == 16B) under MSVC 14.16.27023
+0x140542280,engine_enum_remap_3_4_5,2026-12-11,DeadMan30,approved,Edge-verified (15/15) against WalkingDead4.exe and 100.00% byte-exact (49B == 49B) under MSVC 14.16.27023
+0x1405481d0,engine_range_select_8_2,2026-12-10,DeadMan30,approved,Edge-verified (16/16) against WalkingDead4.exe and 100.00% byte-exact (20B == 20B) under MSVC 14.16.27023
+0x14054b2a0,engine_timer_enable,2026-12-11,DeadMan30,approved,Edge-verified (16/16) against WalkingDead4.exe and 100.00% byte-exact (57B == 57B) under MSVC 14.16.27023
+0x14059c850,engine_object_update_flag_mask,2026-12-11,DeadMan30,approved,Edge-verified (14/14) against WalkingDead4.exe and 100.00% byte-exact (22B == 22B) under MSVC 14.16.27023
+0x1405c38f0,engine_selector_bit_test,2026-12-11,DeadMan30,approved,Edge-verified (18/18) against WalkingDead4.exe and 100.00% byte-exact (60B == 60B) under MSVC 14.16.27023
+0x1405eb080,engine_fnv1_hash3,2026-12-06,DeadMan30,approved,Edge-verified (10/10) against WalkingDead4.exe and 100.00% byte-exact (59B == 59B) under MSVC 14.16.27023
+0x1405edb30,engine_flag_select_3_4,2026-12-10,DeadMan30,approved,Edge-verified (22/22) against WalkingDead4.exe and 100.00% byte-exact (20B == 20B) under MSVC 14.16.27023
+0x1405efce0,engine_sorted_array_contains,2026-12-11,DeadMan30,approved,Edge-verified (38/38) against WalkingDead4.exe and 100.00% byte-exact (91B == 91B) under MSVC 14.16.27023
+0x1405f4df0,engine_enum_map_default1,2026-12-11,DeadMan30,approved,Edge-verified (15/15) against WalkingDead4.exe and 100.00% byte-exact (39B == 39B) under MSVC 14.16.27023
+0x14061cab0,engine_bitset_test,2026-12-11,DeadMan30,approved,Edge-verified (19/19) against WalkingDead4.exe and 100.00% byte-exact (24B == 24B) under MSVC 14.16.27023
 0x140951910,engine_lua_atpanic,2026-11-25,DeadMan30,approved,Edge-verified against WalkingDead4.exe and 100.00% byte-exact under MSVC 14.16.27023
 0x140951950,engine_lua_absindex,2026-11-25,DeadMan30,approved,Edge-verified (10/10); live-recorded (32/32); 100.00% byte-exact under MSVC 14.44.35207
 0x140951980,engine_lua_gettop,2026-11-25,DeadMan30,approved,Edge-verified (6/6) and live-recorded replay verified (32/32) against WalkingDead4.exe
@@ -37,3 +55,5 @@ address,name,date,reviewer,verdict,notes
 0x1409526d0,engine_lua_pushlightuserdata,2026-11-25,DeadMan30,approved,Edge-verified (4/4) and live-recorded replay verified (32/32) against WalkingDead4.exe
 0x1409526f0,engine_lua_pushthread,2026-11-25,DeadMan30,approved,Edge-verified against WalkingDead4.exe and 100.00% byte-exact under MSVC 14.16.27023
 0x140952fa0,engine_lua_getctx,2026-11-25,DeadMan30,approved,Edge-verified against WalkingDead4.exe and 100.00% byte-exact under MSVC 14.16.27023
+0x140958900,engine_log2_bucket_u32,2026-12-10,DeadMan30,approved,Edge-verified (24/24) against WalkingDead4.exe and 100.00% byte-exact (40B == 40B) under MSVC 14.16.27023
+0x140958930,engine_log2_bucket_expand_u32,2026-12-10,DeadMan30,approved,Edge-verified (22/22) against WalkingDead4.exe and 100.00% byte-exact (21B == 21B) under MSVC 14.16.27023

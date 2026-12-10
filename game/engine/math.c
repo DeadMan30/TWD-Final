@@ -30,13 +30,7 @@ void twd_engine_mat4_identity(float mat[16]) {
     mat[15] = 1.0f;
 }
 
-#ifdef _MSC_VER
-#define TWD_FORCEINLINE static __forceinline
-#else
-#define TWD_FORCEINLINE static inline __attribute__((always_inline))
-#endif
-
-TWD_FORCEINLINE void mat4_diagonal_rev_zero(float mat[16], float sx, float sy, float sz) {
+static inline void mat4_diagonal_rev_zero(float mat[16], float sx, float sy, float sz) {
     mat[0] = sx;
     mat[13] = 0.0f;
     mat[14] = 0.0f;
@@ -197,4 +191,17 @@ void twd_engine_mat4_from_diag_translation(float mat[16], float tx, float ty, fl
     mat[9] = 0.0f;
     mat[11] = 0.0f;
     mat[15] = 1.0f;
+}
+
+/*
+ * Original: WalkingDead4.exe @ 0x1402b2c50 (32 bytes, 1 caller)
+ *
+ * Unsigned saturating difference: returns 0 when value < base, otherwise
+ * value - base, capped at limit when limit is non-zero. A zero limit means
+ * "no cap". The original uses conditional moves for both selections.
+ */
+TWD_EXPORT
+uint64_t twd_engine_unsigned_diff_clamp(uint64_t value, uint64_t base, uint64_t limit) {
+    uint64_t diff = (value >= base) ? value - base : 0;
+    return limit == 0 ? diff : (diff < limit ? diff : limit);
 }

@@ -468,6 +468,30 @@ int twd_d3dtx_decode_rgba8(const twd_d3dtx_image_t *img, uint8_t **out_rgba, siz
     return 0;
 }
 
+static uint32_t d3dtx_classify_rgba_alpha(const twd_d3dtx_image_t *parsed, const uint8_t *rgba) {
+    if (!parsed || !rgba || parsed->width == 0u || parsed->height == 0u) return TWD_BLEND_OPAQUE;
+    uint32_t fmt = parsed->surface_format;
+    if (parsed->alpha_mode == 0 &&
+        fmt != TWD_T3_FMT_DXT5 && fmt != TWD_T3_FMT_DXT3 &&
+        fmt != TWD_T3_FMT_A8 && fmt != TWD_T3_FMT_RGBA8 && fmt != TWD_T3_FMT_ARGB8) {
+        return TWD_BLEND_OPAQUE;
+    }
+    uint32_t total = parsed->width * parsed->height;
+    uint32_t step = (total > 4096u) ? (total / 4096u) : 1u;
+    uint32_t sampled = 0u, opaque_cnt = 0u, semi_cnt = 0u, clear_cnt = 0u;
+    for (uint32_t i = 0u; i < total; i += step) {
+        uint8_t a = rgba[(size_t)i * 4u + 3u];
+        if (a >= 230u) opaque_cnt++;
+        else if (a >= 8u) semi_cnt++;
+        else clear_cnt++;
+        sampled++;
+    }
+    if (sampled == 0u || (semi_cnt == 0u && clear_cnt == 0u)) return TWD_BLEND_OPAQUE;
+    if (semi_cnt > 0u && opaque_cnt * 4u < semi_cnt) return TWD_BLEND_TRANSLUCENT;
+    if ((semi_cnt + clear_cnt) * 20u >= sampled) return TWD_BLEND_CUTOUT;
+    return TWD_BLEND_OPAQUE;
+}
+
 twd_gfx_texture_t *twd_d3dtx_upload_gfx_texture(
     twd_gfx_device_t *dev, const void *d3dtx_bytes, size_t d3dtx_size, twd_d3dtx_image_t *out_info) {
     if (!dev || !d3dtx_bytes || d3dtx_size == 0u) return NULL;
@@ -489,6 +513,7 @@ twd_gfx_texture_t *twd_d3dtx_upload_gfx_texture(
         twd_d3dtx_free(&parsed);
         return NULL;
     }
+    twd_gfx_texture_set_alpha_class(tex, d3dtx_classify_rgba_alpha(&parsed, rgba));
     free(rgba);
     if (out_info) {
         *out_info = parsed;

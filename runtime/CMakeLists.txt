@@ -13,6 +13,7 @@ add_library(twdrt STATIC
     d3dtx.c
     font.c
     scene.c
+    anim.c
     d3dmesh.c
     savegame.c
     blowfish.c
@@ -22,6 +23,10 @@ add_library(twdrt STATIC
     $<$<NOT:$<BOOL:${ANDROID}>>:platform_host.c>
 )
 target_include_directories(twdrt PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
+if(WIN32)
+    target_link_libraries(twdrt PUBLIC user32)
+endif()
 
 if(UNIX AND NOT ANDROID)
     find_package(Threads REQUIRED)

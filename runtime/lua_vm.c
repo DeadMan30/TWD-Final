@@ -427,6 +427,34 @@ int twd_lua_vm_register(twd_lua_vm_t *vm, const char *name, twd_lua_cfunc_t fn, 
     return table_set(vm->globals, name, &v);
 }
 
+int twd_lua_vm_set_table_cfunc(twd_lua_vm_t *vm,
+                               const char *table_name,
+                               const char *field_name,
+                               twd_lua_cfunc_t fn,
+                               void *user) {
+    if (!vm || !table_name || !field_name || !fn) return -1;
+    const twd_lua_val_t *existing = table_get(vm->globals, table_name);
+    lua_table_t *tbl = (existing && existing->kind == TWD_LUA_T_TABLE)
+        ? (lua_table_t *)existing->u.ptr : NULL;
+    if (!tbl) {
+        tbl = vm_alloc_table(vm);
+        if (!tbl) return -1;
+        twd_lua_val_t tv;
+        memset(&tv, 0, sizeof(tv));
+        tv.kind = TWD_LUA_T_TABLE;
+        tv.u.ptr = tbl;
+        if (table_set(vm->globals, table_name, &tv) != 0) return -1;
+    }
+    lua_cfunc_binding_t b;
+    b.fn = fn;
+    b.user = user;
+    twd_lua_val_t fv;
+    memset(&fv, 0, sizeof(fv));
+    fv.kind = TWD_LUA_T_CFUNC;
+    fv.u.ptr = &b;
+    return table_set(tbl, field_name, &fv);
+}
+
 int twd_lua_vm_set_global_str(twd_lua_vm_t *vm, const char *name, const char *val) {
     if (!vm || !name) return -1;
     twd_lua_val_t v;
@@ -1315,20 +1343,18 @@ int twd_lua_vm_exec_vfs(twd_lua_vm_t *vm, const char *rel_path) {
     return rc;
 }
 
-int twd_lua_vm_call_global(twd_lua_vm_t *vm,
-                           const char *name,
-                           int argc,
-                           const twd_lua_val_t *argv,
-                           twd_lua_val_t *out_ret) {
-    if (!vm || !name || vm->call_depth >= 16u) return -1;
-    const twd_lua_val_t *fnv = table_get(vm->globals, name);
-    if (!fnv) return -1;
-    if (fnv->kind == TWD_LUA_T_CFUNC && fnv->u.ptr) {
-        const lua_cfunc_binding_t *bind = (const lua_cfunc_binding_t *)fnv->u.ptr;
+int twd_lua_vm_call_val(twd_lua_vm_t *vm,
+                        const twd_lua_val_t *fn_val,
+                        int argc,
+                        const twd_lua_val_t *argv,
+                        twd_lua_val_t *out_ret) {
+    if (!vm || !fn_val || vm->call_depth >= 16u) return -1;
+    if (fn_val->kind == TWD_LUA_T_CFUNC && fn_val->u.ptr) {
+        const lua_cfunc_binding_t *bind = (const lua_cfunc_binding_t *)fn_val->u.ptr;
         return bind->fn(vm, bind->user, argc, argv, out_ret);
     }
-    if (fnv->kind == TWD_LUA_T_CLOSURE && fnv->u.ptr) {
-        const lua_closure_t *cl = (const lua_closure_t *)fnv->u.ptr;
+    if (fn_val->kind == TWD_LUA_T_CLOSURE && fn_val->u.ptr) {
+        const lua_closure_t *cl = (const lua_closure_t *)fn_val->u.ptr;
         if (!cl->pr) return -1;
         vm->call_depth++;
         int rc = vm_exec_proto_closure(vm, cl->pr, cl->upvals, cl->nupvals, argc, argv, out_ret);
@@ -1336,4 +1362,14 @@ int twd_lua_vm_call_global(twd_lua_vm_t *vm,
         return rc;
     }
     return -1;
+}
+
+int twd_lua_vm_call_global(twd_lua_vm_t *vm,
+                           const char *name,
+                           int argc,
+                           const twd_lua_val_t *argv,
+                           twd_lua_val_t *out_ret) {
+    if (!vm || !name) return -1;
+    const twd_lua_val_t *fnv = table_get(vm->globals, name);
+    return twd_lua_vm_call_val(vm, fnv, argc, argv, out_ret);
 }

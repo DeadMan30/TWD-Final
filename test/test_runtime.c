@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "twd_runtime.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -110,6 +111,15 @@ typedef struct mock_gl_state {
     float u_use_tex;
     float vp_w, vp_h;
     uint32_t swap_calls;
+    uint32_t draw_elements_calls;
+    uint32_t draw_elements_indices_total;
+    uint32_t uniform_mat4_calls;
+    uint32_t active_tex_unit_mask;
+    float last_use_norm;
+    float last_use_ink;
+    float last_use_detail;
+    int32_t last_alpha_mode;
+    uint32_t saw_depth_mask_off;
 } mock_gl_state_t;
 
 static mock_gl_state_t s_mgl;
@@ -150,7 +160,11 @@ static void mgl_gen_textures(int32_t n, uint32_t *out) {
 static void mgl_del_textures(int32_t n, const uint32_t *ids) {
     for (int32_t i = 0; i < n; ++i) { if (ids[i]) s_mgl.active_textures--; }
 }
-static void mgl_active_texture(uint32_t tex) { (void)tex; }
+static void mgl_active_texture(uint32_t tex) {
+    if (tex >= 0x84C0u && tex < 0x84C8u) {
+        s_mgl.active_tex_unit_mask |= (1u << (tex - 0x84C0u));
+    }
+}
 static void mgl_bind_texture(uint32_t tgt, uint32_t tex) { (void)tgt; (void)tex; }
 static void mgl_tex_image_2d(uint32_t t, int32_t l, int32_t ifmt, int32_t w, int32_t h,
                              int32_t b, uint32_t fmt, uint32_t ty, const void *px) {
@@ -185,6 +199,10 @@ static int32_t mgl_get_attrib(uint32_t p, const char *name) {
     if (strcmp(name, "a_pos") == 0) return 0;
     if (strcmp(name, "a_uv") == 0) return 1;
     if (strcmp(name, "a_col") == 0) return 2;
+    if (strcmp(name, "a_nrm") == 0) return 3;
+    if (strcmp(name, "a_bone_idx") == 0) return 4;
+    if (strcmp(name, "a_bone_w") == 0) return 5;
+    if (strcmp(name, "a_tan") == 0) return 6;
     return -1;
 }
 static int32_t mgl_get_unif(uint32_t p, const char *name) {
@@ -193,6 +211,21 @@ static int32_t mgl_get_unif(uint32_t p, const char *name) {
     if (strcmp(name, "u_tex") == 0) return 11;
     if (strcmp(name, "u_use_tex") == 0) return 12;
     if (strcmp(name, "u_use_z") == 0) return 13;
+    if (strcmp(name, "u_model") == 0) return 14;
+    if (strcmp(name, "u_nrm_mat") == 0) return 15;
+    if (strcmp(name, "u_vp") == 0) return 16;
+    if (strcmp(name, "u_color") == 0) return 17;
+    if (strcmp(name, "u_use_skin") == 0) return 18;
+    if (strcmp(name, "u_bone_count") == 0) return 19;
+    if (strcmp(name, "u_bone_tex") == 0) return 20;
+    if (strcmp(name, "u_norm_tex") == 0) return 21;
+    if (strcmp(name, "u_ink_tex") == 0) return 22;
+    if (strcmp(name, "u_detail_tex") == 0) return 23;
+    if (strcmp(name, "u_use_norm") == 0) return 24;
+    if (strcmp(name, "u_use_ink") == 0) return 25;
+    if (strcmp(name, "u_use_detail") == 0) return 26;
+    if (strcmp(name, "u_alpha_mode") == 0) return 27;
+    if (strcmp(name, "u_cam_pos") == 0) return 28;
     return -1;
 }
 static void mgl_enable_vaa(uint32_t idx) { (void)idx; }
@@ -200,19 +233,37 @@ static void mgl_disable_vaa(uint32_t idx) { (void)idx; }
 static void mgl_vap(uint32_t idx, int32_t sz, uint32_t ty, uint8_t norm, int32_t st, const void *ptr) {
     (void)idx; (void)sz; (void)ty; (void)norm; (void)st; (void)ptr;
 }
-static void mgl_u1i(int32_t loc, int32_t v) { (void)loc; (void)v; }
+static void mgl_u1i(int32_t loc, int32_t v) {
+    (void)loc; (void)v;
+}
 static void mgl_u1f(int32_t loc, float v) {
     if (loc == 12) s_mgl.u_use_tex = v;
     else if (loc == 13) s_mgl.u_use_z = v;
+    else if (loc == 24) s_mgl.last_use_norm = v;
+    else if (loc == 25) s_mgl.last_use_ink = v;
+    else if (loc == 26) s_mgl.last_use_detail = v;
+    else if (loc == 27) s_mgl.last_alpha_mode = (int32_t)(v + 0.5f);
 }
 static void mgl_u2f(int32_t loc, float x, float y) { (void)loc; (void)x; (void)y; }
+static void mgl_u3f(int32_t loc, float x, float y, float z) { (void)loc; (void)x; (void)y; (void)z; }
 static void mgl_u4f(int32_t loc, float x, float y, float z, float w) {
     (void)loc; (void)x; (void)y; (void)z; (void)w;
 }
+static void mgl_u4fv(int32_t loc, int32_t cnt, const float *v) { (void)loc; (void)cnt; (void)v; }
+static void mgl_um4fv(int32_t loc, int32_t cnt, uint8_t tr, const float *v) {
+    (void)loc; (void)tr; (void)v;
+    if (cnt > 0) s_mgl.uniform_mat4_calls += (uint32_t)cnt;
+}
+static void mgl_get_iv(uint32_t pname, int32_t *out) {
+    (void)pname; if (out) *out = 1024;
+}
+static void mgl_cull(uint32_t mode) { (void)mode; }
 static void mgl_enable(uint32_t cap) { if (cap == 0x0B71u) s_mgl.depth_enabled = 1; }
 static void mgl_disable(uint32_t cap) { if (cap == 0x0B71u) s_mgl.depth_enabled = 0; }
 static void mgl_depth_func(uint32_t fn) { (void)fn; }
-static void mgl_depth_mask(uint8_t m) { (void)m; }
+static void mgl_depth_mask(uint8_t m) {
+    if (m == 0u) s_mgl.saw_depth_mask_off++;
+}
 static void mgl_blend_func(uint32_t s, uint32_t d) { (void)s; (void)d; }
 static void mgl_gen_vaos(int32_t n, uint32_t *out) {
     for (int32_t i = 0; i < n; ++i) { out[i] = s_mgl.next_id++; s_mgl.active_vaos++; }
@@ -229,6 +280,11 @@ static void mgl_draw_arrays(uint32_t mode, int32_t first, int32_t count) {
     if (!s_mgl.depth_enabled && s_mgl.u_use_z < 0.5f) s_mgl.saw_depth_disabled_draws++;
     if (s_mgl.u_use_tex > 0.5f) s_mgl.saw_tex_enabled_draws++;
     else s_mgl.saw_tex_disabled_draws++;
+}
+static void mgl_draw_elements(uint32_t mode, int32_t count, uint32_t type, const void *idx) {
+    (void)mode; (void)type; (void)idx;
+    s_mgl.draw_elements_calls++;
+    if (count > 0) s_mgl.draw_elements_indices_total += (uint32_t)count;
 }
 static int mgl_swap(void *user) {
     (void)user;
@@ -1339,6 +1395,7 @@ int main(void) {
         const uint8_t *up_px = (const uint8_t *)twd_gfx_texture_data(up_tex, &up_sz);
         TWD_CHECK(up_px != NULL && up_sz == 64u);
         TWD_CHECK(up_px[0] == 255u && up_px[6] == 255u && up_px[12] == 85u);
+        TWD_CHECK(twd_gfx_texture_get_alpha_class(up_tex) == TWD_BLEND_OPAQUE);
         twd_gfx_texture_destroy(up_tex);
         twd_d3dtx_free(&img);
 
@@ -2956,6 +3013,638 @@ int main(void) {
         twd_gfx_device_destroy(hw);
         TWD_CHECK(s_mgl.active_buffers == 0 && s_mgl.active_textures == 0 &&
                   s_mgl.active_programs == 0 && s_mgl.active_vaos == 0);
+    }
+
+    /* Skeletal .skl FK, .anm CSPK2 decode, .chore clip sampling & skinned .d3dmesh draw */
+    {
+        uint64_t crc_pelvis = twd_crc64(0ULL, "pelvis");
+        uint64_t crc_hand = twd_crc64(0ULL, "hand_r");
+        uint8_t skl_buf[512];
+        memset(skl_buf, 0, sizeof(skl_buf));
+        size_t so = 0u;
+        memcpy(skl_buf + so, "6VSM", 4u); so += 4u;
+        size_t s_def_off = so; so += 4u;
+        so += 8u; /* dbg + async */
+        ttarch_wr_u32(skl_buf + so, 0u); so += 4u;
+        size_t s_start = so;
+        ttarch_wr_u32(skl_buf + so, 200u); so += 4u;
+        ttarch_wr_u32(skl_buf + so, 2u); so += 4u; /* bone_count = 2 */
+        float fone = 1.0f, fy0 = 1.0f, fy1 = 0.5f;
+        /* Bone 0: pelvis */
+        ttarch_wr_u64(skl_buf + so, crc_pelvis); so += 8u;
+        ttarch_wr_u64(skl_buf + so, 0ULL); so += 8u;
+        ttarch_wr_u32(skl_buf + so, 0xffffffffu); so += 4u;
+        ttarch_wr_u64(skl_buf + so, 0ULL); so += 8u;
+        ttarch_wr_u32(skl_buf + so, 0xffffffffu); so += 4u;
+        memcpy(skl_buf + so + 4u, &fy0, 4u); so += 12u; /* local_pos=(0,1,0) */
+        memcpy(skl_buf + so + 12u, &fone, 4u); so += 16u; /* local_quat=(0,0,0,1) */
+        ttarch_wr_u32(skl_buf + so, 32u); so += 4u; /* rx_blk */
+        memcpy(skl_buf + so + 12u, &fone, 4u); so += 28u; /* rest_rot + rest_pos */
+        for (int k = 0; k < 9; ++k) { memcpy(skl_buf + so, &fone, 4u); so += 4u; }
+        ttarch_wr_u32(skl_buf + so, 4u); so += 4u;
+        ttarch_wr_u32(skl_buf + so, 4u); so += 4u;
+        ttarch_wr_u32(skl_buf + so, 0u); so += 4u;
+        /* Bone 1: hand_r parented to bone 0 */
+        ttarch_wr_u64(skl_buf + so, crc_hand); so += 8u;
+        ttarch_wr_u64(skl_buf + so, crc_pelvis); so += 8u;
+        ttarch_wr_u32(skl_buf + so, 0u); so += 4u;
+        ttarch_wr_u64(skl_buf + so, 0ULL); so += 8u;
+        ttarch_wr_u32(skl_buf + so, 0xffffffffu); so += 4u;
+        memcpy(skl_buf + so + 4u, &fy1, 4u); so += 12u; /* local_pos=(0,0.5,0) */
+        memcpy(skl_buf + so + 12u, &fone, 4u); so += 16u; /* local_quat=(0,0,0,1) */
+        ttarch_wr_u32(skl_buf + so, 32u); so += 4u;
+        memcpy(skl_buf + so + 12u, &fone, 4u); so += 28u;
+        for (int k = 0; k < 9; ++k) { memcpy(skl_buf + so, &fone, 4u); so += 4u; }
+        ttarch_wr_u32(skl_buf + so, 4u); so += 4u;
+        ttarch_wr_u32(skl_buf + so, 4u); so += 4u;
+        ttarch_wr_u32(skl_buf + so, 0u); so += 4u;
+        ttarch_wr_u32(skl_buf + s_def_off, (uint32_t)(so - s_start));
+
+        twd_skeleton_t skl;
+        TWD_CHECK(twd_skeleton_parse_memory(skl_buf, so, &skl) == 0);
+        TWD_CHECK(skl.bone_count == 2u);
+        TWD_CHECK(twd_skeleton_find_bone(&skl, crc_hand) == 1);
+        TWD_CHECK(fabsf(skl.inv_bind_mats[16 + 7] - (-1.5f)) < 1e-4f);
+
+        twd_pose_bone_t poses[2];
+        float bworld[32];
+        twd_skeleton_init_rest_pose(&skl, poses);
+        poses[0].quat[0] = 0.0f; poses[0].quat[1] = 0.0f;
+        poses[0].quat[2] = 0.70710678f; poses[0].quat[3] = 0.70710678f;
+        twd_skeleton_eval_fk(&skl, poses, bworld);
+        TWD_CHECK(fabsf(bworld[16 + 3] - (-0.5f)) < 1e-4f);
+        TWD_CHECK(fabsf(bworld[16 + 7] - 1.0f) < 1e-4f);
+
+        /* Synthetic MSV6 .anm with CSPK2: 1 full quat pack (drop=0 -> +90 deg Y rot) */
+        uint8_t anm_buf[512];
+        memset(anm_buf, 0, sizeof(anm_buf));
+        size_t ao = 0u;
+        memcpy(anm_buf + ao, "6VSM", 4u); ao += 4u;
+        size_t a_def_off = ao; ao += 4u;
+        ao += 8u;
+        ttarch_wr_u32(anm_buf + ao, 0u); ao += 4u;
+        size_t a_start = ao;
+        uint64_t anm_crc = twd_crc64(0ULL, "test_rot_y.anm");
+        ttarch_wr_u32(anm_buf + ao + 0x00u, 5u);
+        ttarch_wr_u64(anm_buf + ao + 0x08u, anm_crc);
+        memcpy(anm_buf + ao + 0x10u, &fone, 4u); /* length = 1.0 */
+        ttarch_wr_u32(anm_buf + ao + 0x1du, 1u); /* val_cnt = 1 */
+        ao += 0x21u;
+        ttarch_wr_u32(anm_buf + ao + 4u, 2u); /* tag = 2 */
+        ttarch_wr_u64(anm_buf + ao + 20u, 0x5d3e9fc6fa9369bfULL);
+        size_t sub_off = ao + 32u;
+        ao += 0x24u;
+        size_t p_start = ao;
+        memcpy(anm_buf + ao + 0x48u, &fone, 4u); /* time_scale = 1.0 */
+        ttarch_wr_u32(anm_buf + ao + 0x4cu, 1u); /* bone_count = 1 */
+        ttarch_wr_u32(anm_buf + ao + 0x50u, 32u); /* sample_bytes = 32 */
+        ao += 0x60u;
+        /* Full quat sample: ix=524288 (0), iy=4194303 (+1/sqrt2), iz=2097152 (0) */
+        uint32_t ix = 524288u, iy = 4194303u, iz = 2097152u;
+        uint32_t w0 = (ix & 0x3ffu) | ((iy & 0x7ffu) << 10u) | ((iz & 0x7ffu) << 21u);
+        uint32_t w1 = ((ix >> 10u) & 0x3ffu) | (((iy >> 11u) & 0x7ffu) << 10u) | (((iz >> 11u) & 0x7ffu) << 21u);
+        for (int s = 0; s < 4; ++s) {
+            ttarch_wr_u32(anm_buf + ao + (size_t)s * 4u, w0);
+            ttarch_wr_u32(anm_buf + ao + 16u + (size_t)s * 4u, w1);
+        }
+        ao += 32u;
+        ttarch_wr_u64(anm_buf + ao, crc_pelvis); ao += 8u;
+        ttarch_wr_u32(anm_buf + ao, (0x4000u << 16u) | 0u); ao += 4u;
+        ttarch_wr_u32(anm_buf + ao, (0x4000u << 16u) | 65535u); ao += 4u;
+        ttarch_wr_u32(anm_buf + sub_off, (uint32_t)(ao - p_start));
+        ttarch_wr_u32(anm_buf + a_def_off, (uint32_t)(ao - a_start));
+
+        twd_anm_t anm;
+        TWD_CHECK(twd_anm_parse_memory(anm_buf, ao, &anm) == 0);
+        TWD_CHECK(anm.has_cspk2 == 1 && anm.cspk2.bone_count == 1u);
+        twd_skeleton_init_rest_pose(&skl, poses);
+        twd_anm_eval_skeleton_pose(&anm, &skl, 0.5f, 1.0f, 0, poses);
+        TWD_CHECK(fabsf(poses[0].quat[1] - 0.70710678f) < 0.01f);
+        TWD_CHECK(fabsf(poses[0].quat[3] - 0.70710678f) < 0.01f);
+
+        /* Synthetic .chore clip extraction + twd_chore_sample_agent_clips */
+        uint8_t ch_buf[256];
+        memset(ch_buf, 0, sizeof(ch_buf));
+        size_t co = 0u;
+        memcpy(ch_buf + co, "6VSM", 4u); co += 4u;
+        size_t c_def_off = co; co += 4u;
+        co += 8u;
+        ttarch_wr_u32(ch_buf + co, 0u); co += 4u;
+        size_t c_start = co;
+        ttarch_wr_u32(ch_buf + co, 18u); co += 4u;
+        ttarch_wr_u32(ch_buf + co, 10u); co += 4u;
+        memcpy(ch_buf + co, "test.chore", 10u); co += 10u;
+        float ch_len = 5.0f, r_len = 2.0f, b_st = 1.0f, b_en = 5.0f;
+        co += 4u;
+        memcpy(ch_buf + co, &ch_len, 4u); co += 4u;
+        ttarch_wr_u32(ch_buf + co, 1u); co += 4u;
+        ttarch_wr_u32(ch_buf + co, 1u); co += 4u;
+        /* ChoreResource[0] */
+        ttarch_wr_u32(ch_buf + co + 0u, 2u);
+        ttarch_wr_u64(ch_buf + co + 4u, anm_crc);
+        memcpy(ch_buf + co + 12u, &r_len, 4u);
+        ttarch_wr_u32(ch_buf + co + 16u, 10u);
+        ttarch_wr_u32(ch_buf + co + 24u, 8u);
+        ttarch_wr_u32(ch_buf + co + 32u, 0x14u);
+        ttarch_wr_u64(ch_buf + co + 36u, anm_crc);
+        ttarch_wr_u64(ch_buf + co + 44u, 0x774cfa08ca715d06ULL);
+        co += 52u;
+        ttarch_wr_u32(ch_buf + co + 0u, 21u);
+        ttarch_wr_u32(ch_buf + co + 4u, 1u);
+        memcpy(ch_buf + co + 8u, &b_st, 4u);
+        memcpy(ch_buf + co + 12u, &b_en, 4u);
+        co += 16u;
+        /* ChoreAgent "Clementine" linking res_idx = 0 */
+        ttarch_wr_u32(ch_buf + co + 0u, 18u);
+        ttarch_wr_u32(ch_buf + co + 4u, 10u);
+        memcpy(ch_buf + co + 8u, "Clementine", 10u);
+        ttarch_wr_u32(ch_buf + co + 22u, 12u);
+        ttarch_wr_u32(ch_buf + co + 26u, 1u);
+        ttarch_wr_u32(ch_buf + co + 30u, 0u);
+        co += 34u;
+        ttarch_wr_u32(ch_buf + c_def_off, (uint32_t)(co - c_start));
+
+        twd_chore_t ch_s;
+        TWD_CHECK(twd_chore_parse_memory(ch_buf, co, &ch_s) == 0);
+        TWD_CHECK(ch_s.clip_count == 1u && ch_s.clips[0].res_crc == anm_crc && ch_s.clips[0].loop == 1);
+        twd_chore_active_clip_t act[4];
+        TWD_CHECK(twd_chore_sample_agent_clips(&ch_s, "Clementine", 0.5f, act, 4u) == 0u);
+        TWD_CHECK(twd_chore_sample_agent_clips(&ch_s, "Clementine", 4.5f, act, 4u) == 1u);
+        TWD_CHECK(fabsf(act[0].local_time_sec - 1.5f) < 1e-4f);
+
+        /* Skinned .d3dmesh + palette + twd_d3dmesh_draw_camera_skinned */
+        uint8_t smb[768];
+        memset(smb, 0, sizeof(smb));
+        size_t mo = 0u;
+        memcpy(smb + mo, "6VSM", 4u); mo += 4u;
+        size_t m_def_off = mo; mo += 4u;
+        mo += 4u;
+        size_t m_async_off = mo; mo += 4u;
+        ttarch_wr_u32(smb + mo, 0u); mo += 4u;
+        size_t m_start = mo;
+        ttarch_wr_u32(smb + mo, 12u); ttarch_wr_u32(smb + mo + 4u, 4u);
+        memcpy(smb + mo + 8u, "skin", 4u); mo += 12u;
+        ttarch_wr_u32(smb + mo, 55u); mo += 4u;
+        mo += 1u; /* mbHasProps */
+        { memcpy(smb + mo, &fone, 4u); } mo += 4u; /* lightmapScale */
+        mo += 4u + 8u + 4u + 1u; /* uv_ver + lod_crc + dep_cnt + has_cp */
+        size_t m_md_off = mo; mo += 4u;
+        size_t m_md_st = mo;
+        size_t m_lod_off = mo; mo += 4u;
+        size_t m_lod_st = mo;
+        ttarch_wr_u32(smb + mo, 1u); mo += 4u; /* lod_count */
+        ttarch_wr_u32(smb + mo, 8u); mo += 8u; /* mBatches[0] empty */
+        ttarch_wr_u32(smb + mo, 8u); mo += 8u; /* mBatches[1] empty */
+        mo += 4u + 24u + 16u + 4u;
+        memcpy(smb + mo + 0u, &fone, 4u);
+        memcpy(smb + mo + 4u, &fone, 4u);
+        memcpy(smb + mo + 8u, &fone, 4u);
+        mo += 12u + 12u + 12u + 8u;
+        ttarch_wr_u32(smb + mo, 3u); mo += 8u; /* vertex_count + flags */
+        ttarch_wr_u32(smb + m_lod_off, (uint32_t)(mo - m_lod_st) + 4u);
+        for (int ci = 0; ci < 6; ++ci) {
+            if (ci == 3) {
+                ttarch_wr_u32(smb + mo, 4u + 4u + 56u);
+                ttarch_wr_u32(smb + mo + 4u, 1u);
+                ttarch_wr_u64(smb + mo + 8u, crc_pelvis);
+                mo += 4u + 4u + 56u;
+            } else {
+                ttarch_wr_u32(smb + mo, 8u);
+                mo += 8u;
+            }
+        }
+        mo += 4u; /* mVertexStreams */
+        /* 4 buffers: ib(6B), pos fmt=0/usage=41 stride=12(36B), bw fmt=41(12B), bi fmt=32(12B) = 66B */
+        ttarch_wr_u32(smb + mo + 4u, 16u); ttarch_wr_u32(smb + mo + 8u, 2u);
+        ttarch_wr_u32(smb + mo + 12u, 3u); ttarch_wr_u32(smb + mo + 16u, 2u); mo += 20u;
+        ttarch_wr_u32(smb + mo + 4u, 0u); ttarch_wr_u32(smb + mo + 8u, 41u);
+        ttarch_wr_u32(smb + mo + 12u, 3u); ttarch_wr_u32(smb + mo + 16u, 12u); mo += 20u;
+        ttarch_wr_u32(smb + mo + 4u, 41u); ttarch_wr_u32(smb + mo + 8u, 9u);
+        ttarch_wr_u32(smb + mo + 12u, 3u); ttarch_wr_u32(smb + mo + 16u, 4u); mo += 20u;
+        ttarch_wr_u32(smb + mo + 4u, 32u); ttarch_wr_u32(smb + mo + 8u, 9u);
+        ttarch_wr_u32(smb + mo + 12u, 3u); ttarch_wr_u32(smb + mo + 16u, 4u); mo += 20u;
+        ttarch_wr_u32(smb + m_md_off, (uint32_t)(mo - m_md_st) + 4u);
+        ttarch_wr_u32(smb + m_def_off, (uint32_t)(mo - m_start));
+        ttarch_wr_u32(smb + m_async_off, 66u);
+        /* ib */
+        smb[mo + 2u] = 1u; smb[mo + 4u] = 2u; mo += 6u;
+        /* pos: tri at (-0.6, 0.0, 0), (0.6, 0.0, 0), (0, 0.8, 0) (below cam y=3.0 view until +2m pelvis move) */
+        float tri_p[9] = {-0.6f, 0.0f, 0.0f,  0.6f, 0.0f, 0.0f,  0.0f, 0.8f, 0.0f};
+        memcpy(smb + mo, tri_p, sizeof(tri_p)); mo += 36u;
+        /* bw: 0 -> w0 = 1.0 */
+        mo += 12u;
+        /* bi: 0 -> bone 0 */
+        mo += 12u;
+
+        twd_d3dmesh_t smesh;
+        TWD_CHECK(twd_d3dmesh_parse_memory(smb, mo, &smesh) == 0);
+        TWD_CHECK(smesh.bone_count == 1u && smesh.blend_indices != NULL && smesh.blend_weights != NULL);
+
+        twd_gfx_desc_t skg_desc;
+        memset(&skg_desc, 0, sizeof(skg_desc));
+        skg_desc.width = 64u; skg_desc.height = 64u;
+        twd_gfx_device_t *skdev = twd_gfx_device_create(&skg_desc);
+        TWD_CHECK(skdev != NULL);
+        const uint8_t *skbb = twd_gfx_backbuffer_data(skdev, NULL, NULL, NULL);
+        TWD_CHECK(skbb != NULL);
+
+        /* Posed skeleton moves pelvis up by +2.0m (from y=1.0 to y=3.0) */
+        twd_skeleton_init_rest_pose(&skl, poses);
+        poses[0].pos[1] = 3.0f;
+        twd_skeleton_eval_fk(&skl, poses, bworld);
+        float pal[16];
+        twd_d3dmesh_build_skin_palette(&smesh, &skl, bworld, pal);
+
+        static const float k_skcam[3] = {0.0f, 3.0f, 3.5f};
+        static const float k_skobj[3] = {0.0f, 0.0f, 0.0f};
+        static const uint8_t k_sktint[4] = {240u, 120u, 90u, 255u};
+        static const float k_skblk[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+
+        twd_gfx_clear(skdev, k_skblk, 1.0f, 0u);
+        TWD_CHECK(twd_d3dmesh_draw_camera_skinned(
+            skdev, &smesh, NULL, 0u, k_skcam, 0.0f, 0.0f, 55.0f,
+            k_skobj, NULL, NULL, NULL, 0u, k_sktint) == 0);
+        int bind_lit = 0;
+        for (size_t pi = 0u; pi < 64u * 64u; ++pi) if (skbb[pi * 4u + 0u] > 80u) bind_lit++;
+
+        twd_gfx_clear(skdev, k_skblk, 1.0f, 0u);
+        TWD_CHECK(twd_d3dmesh_draw_camera_skinned(
+            skdev, &smesh, NULL, 0u, k_skcam, 0.0f, 0.0f, 55.0f,
+            k_skobj, NULL, NULL, pal, 1u, k_sktint) == 0);
+        int skin_lit = 0;
+        for (size_t pi = 0u; pi < 64u * 64u; ++pi) if (skbb[pi * 4u + 0u] > 80u) skin_lit++;
+        TWD_CHECK(bind_lit == 0 && skin_lit > 20);
+
+        twd_gfx_device_destroy(skdev);
+        twd_d3dmesh_free(&smesh);
+        twd_chore_free(&ch_s);
+        twd_anm_free(&anm);
+        twd_skeleton_free(&skl);
+    }
+
+    /* Vertex-normal lighting & GPU hardware 3D skinned batch pipeline tests */
+    {
+        uint8_t nv_vb[6u * 20u];
+        uint16_t nv_ib[6] = {0u, 1u, 2u, 3u, 4u, 5u};
+        static const float k_coords[6][3] = {
+            {-1.5f, -0.8f, 0.0f}, {-0.3f, -0.8f, 0.0f}, {-0.9f, 0.8f, 0.0f},
+            { 0.3f, -0.8f, 0.0f}, { 1.5f, -0.8f, 0.0f}, { 0.9f, 0.8f, 0.0f}
+        };
+        int8_t nv_norms[6 * 4];
+        uint8_t nv_bi[6 * 4];
+        uint32_t nv_bw[6];
+        for (int vi = 0; vi < 6; ++vi) {
+            size_t vo = (size_t)vi * 20u;
+            uint32_t bits = 0u;
+            for (int k = 0; k < 3; ++k) {
+                memcpy(&bits, &k_coords[vi][k], sizeof(bits));
+                ttarch_wr_u32(nv_vb + vo + (size_t)k * 4u, bits);
+            }
+            float uv_half = 0.5f;
+            memcpy(&bits, &uv_half, sizeof(bits));
+            ttarch_wr_u32(nv_vb + vo + 12u, bits);
+            ttarch_wr_u32(nv_vb + vo + 16u, bits);
+            int sgn = (vi < 3) ? 1 : -1;
+            nv_norms[vi * 4 + 0] = (int8_t)(sgn * 57);
+            nv_norms[vi * 4 + 1] = (int8_t)(sgn * 91);
+            nv_norms[vi * 4 + 2] = (int8_t)(sgn * 67);
+            nv_norms[vi * 4 + 3] = 0;
+            nv_bi[vi * 4 + 0] = 0u;
+            nv_bi[vi * 4 + 1] = 0u;
+            nv_bi[vi * 4 + 2] = 0u;
+            nv_bi[vi * 4 + 3] = 0u;
+            nv_bw[vi] = 0u;
+        }
+        twd_d3dmesh_t nmesh;
+        memset(&nmesh, 0, sizeof(nmesh));
+        nmesh.vertex_data = nv_vb;
+        nmesh.vertex_bytes = sizeof(nv_vb);
+        nmesh.vertex_stride = 20u;
+        nmesh.vertex_count = 6u;
+        nmesh.index_data = (uint8_t *)nv_ib;
+        nmesh.index_bytes = sizeof(nv_ib);
+        nmesh.index_count = 6u;
+        nmesh.index_stride = 2u;
+        nmesh.normals = nv_norms;
+        nmesh.blend_indices = nv_bi;
+        nmesh.blend_weights = nv_bw;
+        nmesh.bone_count = 1u;
+
+        /* 1. Software fallback smooth vertex-normal shading */
+        twd_gfx_desc_t swd;
+        memset(&swd, 0, sizeof(swd));
+        swd.width = 64u; swd.height = 64u; swd.preferred_backend = TWD_GFX_BACKEND_NONE;
+        twd_gfx_device_t *sw_g = twd_gfx_device_create(&swd);
+        TWD_CHECK(sw_g != NULL);
+        static const float k_ncam[3] = {0.0f, 0.0f, 3.0f};
+        static const float k_nblk[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        static const uint8_t k_nwht[4] = {255u, 255u, 255u, 255u};
+        twd_gfx_clear(sw_g, k_nblk, 1.0f, 0u);
+        TWD_CHECK(twd_d3dmesh_draw_camera_gpu(
+            sw_g, &nmesh, NULL, NULL, 0u, k_ncam, 0.0f, 0.0f, 55.0f,
+            NULL, NULL, NULL, NULL, 0u, k_nwht) == 0);
+        const uint8_t *nbb = twd_gfx_backbuffer_data(sw_g, NULL, NULL, NULL);
+        TWD_CHECK(nbb != NULL);
+        const uint8_t *px_lit = nbb + ((size_t)32u * 64u + 19u) * 4u;
+        const uint8_t *px_drk = nbb + ((size_t)32u * 64u + 45u) * 4u;
+        TWD_CHECK(px_lit[0] > 200u && px_drk[0] > 40u && px_drk[0] < 100u &&
+                  (uint32_t)px_lit[0] > (uint32_t)px_drk[0] * 2u);
+        twd_gfx_device_destroy(sw_g);
+
+        /* 2. Mock GLES3 hardware 3D VBO/IBO, bone palette texture upload & glDrawElements */
+        memset(&s_mgl, 0, sizeof(s_mgl));
+        s_mgl.next_id = 1u;
+        twd_gfx_desc_t hw3d_desc;
+        memset(&hw3d_desc, 0, sizeof(hw3d_desc));
+        hw3d_desc.width = 64u; hw3d_desc.height = 64u; hw3d_desc.preferred_backend = TWD_GFX_BACKEND_NONE;
+        twd_gfx_device_t *hw3d = twd_gfx_device_create(&hw3d_desc);
+        TWD_CHECK(hw3d != NULL);
+
+        twd_gfx_gl_procs_t m3d;
+        memset(&m3d, 0, sizeof(m3d));
+        m3d.glViewport = mgl_viewport;
+        m3d.glClearColor = mgl_clear_color;
+        m3d.glClear = mgl_clear;
+        m3d.glDrawArrays = mgl_draw_arrays;
+        m3d.glDrawElements = mgl_draw_elements;
+        m3d.glGenBuffers = mgl_gen_buffers;
+        m3d.glDeleteBuffers = mgl_del_buffers;
+        m3d.glBindBuffer = mgl_bind_buffer;
+        m3d.glBufferData = mgl_buffer_data;
+        m3d.glBufferSubData = mgl_buffer_sub_data;
+        m3d.glGenTextures = mgl_gen_textures;
+        m3d.glDeleteTextures = mgl_del_textures;
+        m3d.glActiveTexture = mgl_active_texture;
+        m3d.glBindTexture = mgl_bind_texture;
+        m3d.glTexImage2D = mgl_tex_image_2d;
+        m3d.glTexSubImage2D = mgl_tex_sub_image_2d;
+        m3d.glTexParameteri = mgl_tex_param;
+        m3d.glCreateShader = mgl_create_shader;
+        m3d.glShaderSource = mgl_shader_src;
+        m3d.glCompileShader = mgl_compile_shader;
+        m3d.glDeleteShader = mgl_delete_shader;
+        m3d.glGetShaderiv = mgl_get_shader_iv;
+        m3d.glCreateProgram = mgl_create_program;
+        m3d.glAttachShader = mgl_attach_shader;
+        m3d.glLinkProgram = mgl_link_program;
+        m3d.glUseProgram = mgl_use_program;
+        m3d.glDeleteProgram = mgl_delete_program;
+        m3d.glGetProgramiv = mgl_get_program_iv;
+        m3d.glGetAttribLocation = mgl_get_attrib;
+        m3d.glGetUniformLocation = mgl_get_unif;
+        m3d.glEnableVertexAttribArray = mgl_enable_vaa;
+        m3d.glDisableVertexAttribArray = mgl_disable_vaa;
+        m3d.glVertexAttribPointer = mgl_vap;
+        m3d.glUniform1i = mgl_u1i;
+        m3d.glUniform1f = mgl_u1f;
+        m3d.glUniform2f = mgl_u2f;
+        m3d.glUniform3f = mgl_u3f;
+        m3d.glUniform4f = mgl_u4f;
+        m3d.glUniform4fv = mgl_u4fv;
+        m3d.glUniformMatrix4fv = mgl_um4fv;
+        m3d.glGetIntegerv = mgl_get_iv;
+        m3d.glCullFace = mgl_cull;
+        m3d.glEnable = mgl_enable;
+        m3d.glDisable = mgl_disable;
+        m3d.glDepthFunc = mgl_depth_func;
+        m3d.glDepthMask = mgl_depth_mask;
+        m3d.glBlendFunc = mgl_blend_func;
+        m3d.glGenVertexArrays = mgl_gen_vaos;
+        m3d.glDeleteVertexArrays = mgl_del_vaos;
+        m3d.glBindVertexArray = mgl_bind_vao;
+        m3d.swap_buffers = mgl_swap;
+
+        TWD_CHECK(twd_gfx_attach_gl_procs(hw3d, &m3d, &s_mgl, 1) == 0);
+        TWD_CHECK(twd_gfx_has_hw_mesh3d(hw3d) == 1);
+
+        twd_d3dmesh_gpu_t ngpu;
+        TWD_CHECK(twd_d3dmesh_upload_gfx(hw3d, &nmesh, &ngpu) == 0);
+        TWD_CHECK(ngpu.vb3d != NULL && ngpu.ib != NULL);
+
+        static const float k_id16[16] = {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f
+        };
+        uint32_t pre_tex_uploads = s_mgl.tex_uploads;
+        TWD_CHECK(twd_d3dmesh_draw_camera_gpu(
+            hw3d, &nmesh, &ngpu, NULL, 0u, k_ncam, 0.0f, 0.0f, 55.0f,
+            NULL, NULL, NULL, k_id16, 1u, k_nwht) == 0);
+        TWD_CHECK(s_mgl.draw_elements_calls == 1u && s_mgl.draw_elements_indices_total == 6u);
+        TWD_CHECK(s_mgl.uniform_mat4_calls >= 3u);
+        TWD_CHECK(s_mgl.tex_uploads >= pre_tex_uploads + 2u); /* bone_gl_tex init + palette update */
+        TWD_CHECK(s_mgl.program_links == 2u); /* tri + mesh3d programs */
+
+        /* Verify custom scene atmosphere (light color/dir, ambient, fog, clip planes, unlit) */
+        {
+            twd_gfx_scene_env_t senv;
+            twd_gfx_get_scene_env(hw3d, &senv);
+            TWD_CHECK(senv.fog_max_opacity == 0.0f && senv.unlit == 0);
+            senv.light_dir[0] = 0.0f; senv.light_dir[1] = 2.0f; senv.light_dir[2] = 0.0f;
+            senv.light_color[0] = 1.0f; senv.light_color[1] = 0.8f; senv.light_color[2] = 0.6f;
+            senv.ambient_sky[0] = 0.2f; senv.ambient_sky[1] = 0.3f; senv.ambient_sky[2] = 0.5f;
+            senv.fog_color[0] = 0.8f; senv.fog_color[1] = 0.7f; senv.fog_color[2] = 0.5f;
+            senv.fog_start = 2.0f; senv.fog_end = 20.0f; senv.fog_density = 0.05f;
+            senv.fog_max_opacity = 0.5f;
+            senv.near_clip = 0.1f; senv.far_clip = 500.0f;
+            senv.unlit = 1;
+            twd_gfx_set_scene_env(hw3d, &senv);
+            twd_gfx_scene_env_t got;
+            twd_gfx_get_scene_env(hw3d, &got);
+            TWD_CHECK(got.light_dir[1] > 0.99f && got.unlit == 1 && got.far_clip == 500.0f);
+            TWD_CHECK(twd_d3dmesh_draw_camera_gpu(
+                hw3d, &nmesh, &ngpu, NULL, 0u, k_ncam, 0.0f, 0.0f, 60.0f,
+                NULL, NULL, NULL, k_id16, 1u, k_nwht) == 0);
+            TWD_CHECK(s_mgl.draw_elements_calls == 2u);
+            twd_gfx_set_scene_env(hw3d, NULL);
+            twd_gfx_get_scene_env(hw3d, &got);
+            TWD_CHECK(got.fog_max_opacity == 0.0f && got.unlit == 0);
+        }
+
+        /* Verify alpha classification, normal/ink/detail binds, and multi-pass batch filtering */
+        {
+            uint8_t px_opq[16u * 16u * 4u];
+            uint8_t px_cut[16u * 16u * 4u];
+            uint8_t px_trs[16u * 16u * 4u];
+            uint8_t px_dummy[4u * 4u * 4u];
+            for (size_t pi = 0u; pi < 16u * 16u; ++pi) {
+                px_opq[pi * 4u + 0u] = 180u; px_opq[pi * 4u + 1u] = 160u;
+                px_opq[pi * 4u + 2u] = 140u; px_opq[pi * 4u + 3u] = 255u;
+                px_cut[pi * 4u + 0u] = 80u;  px_cut[pi * 4u + 1u] = 150u;
+                px_cut[pi * 4u + 2u] = 60u;
+                px_cut[pi * 4u + 3u] = ((pi & 1u) == 0u) ? 255u : 0u;
+                px_trs[pi * 4u + 0u] = 190u; px_trs[pi * 4u + 1u] = 210u;
+                px_trs[pi * 4u + 2u] = 220u; px_trs[pi * 4u + 3u] = 96u;
+            }
+            memset(px_dummy, 255, sizeof(px_dummy));
+
+            twd_gfx_texture_t *t_opq = twd_gfx_texture_create(hw3d, 16u, 16u, 0u);
+            twd_gfx_texture_t *t_cut = twd_gfx_texture_create(hw3d, 16u, 16u, 0u);
+            twd_gfx_texture_t *t_trs = twd_gfx_texture_create(hw3d, 16u, 16u, 0u);
+            twd_gfx_texture_t *t_nrm = twd_gfx_texture_create(hw3d, 16u, 16u, 0u);
+            twd_gfx_texture_t *t_ink = twd_gfx_texture_create(hw3d, 16u, 16u, 0u);
+            twd_gfx_texture_t *t_det = twd_gfx_texture_create(hw3d, 16u, 16u, 0u);
+            twd_gfx_texture_t *t_dmy = twd_gfx_texture_create(hw3d, 4u, 4u, 0u);
+            TWD_CHECK(t_opq != NULL && t_cut != NULL && t_trs != NULL);
+            TWD_CHECK(t_nrm != NULL && t_ink != NULL && t_det != NULL && t_dmy != NULL);
+            TWD_CHECK(twd_gfx_texture_update(t_opq, px_opq, sizeof(px_opq)) == 0);
+            TWD_CHECK(twd_gfx_texture_update(t_cut, px_cut, sizeof(px_cut)) == 0);
+            TWD_CHECK(twd_gfx_texture_update(t_trs, px_trs, sizeof(px_trs)) == 0);
+            TWD_CHECK(twd_gfx_texture_update(t_nrm, px_opq, sizeof(px_opq)) == 0);
+            TWD_CHECK(twd_gfx_texture_update(t_ink, px_opq, sizeof(px_opq)) == 0);
+            TWD_CHECK(twd_gfx_texture_update(t_det, px_opq, sizeof(px_opq)) == 0);
+            TWD_CHECK(twd_gfx_texture_update(t_dmy, px_dummy, sizeof(px_dummy)) == 0);
+            TWD_CHECK(twd_gfx_texture_get_alpha_class(t_opq) == TWD_BLEND_OPAQUE);
+            twd_gfx_texture_set_alpha_class(t_cut, TWD_BLEND_CUTOUT);
+            twd_gfx_texture_set_alpha_class(t_trs, TWD_BLEND_TRANSLUCENT);
+            TWD_CHECK(twd_gfx_texture_get_alpha_class(t_cut) == TWD_BLEND_CUTOUT);
+            TWD_CHECK(twd_gfx_texture_get_alpha_class(t_trs) == TWD_BLEND_TRANSLUCENT);
+
+            twd_d3dmesh_batch_t tbatches[2];
+            memset(tbatches, 0, sizeof(tbatches));
+            tbatches[0].start_index = 0u;
+            tbatches[0].num_indices = 3u;
+            tbatches[0].num_primitives = 1u;
+            tbatches[0].material_index = 0;
+            tbatches[1].start_index = 3u;
+            tbatches[1].num_indices = 3u;
+            tbatches[1].num_primitives = 1u;
+            tbatches[1].material_index = 1;
+            twd_d3dmesh_t bmesh = nmesh;
+            bmesh.batch_count = 2u;
+            bmesh.batches = tbatches;
+
+            twd_d3dmesh_mat_maps_t mats[2];
+            memset(mats, 0, sizeof(mats));
+            mats[0].diffuse = t_opq;
+            mats[0].normal = t_nrm;
+            mats[0].ink = t_ink;
+            mats[0].detail = t_det;
+            mats[1].diffuse = t_trs;
+            mats[1].ink = t_dmy;
+            mats[1].detail = t_dmy;
+
+            twd_gfx_scene_env_t penv;
+            twd_gfx_get_scene_env(hw3d, &penv);
+            penv.render_pass = TWD_PASS_OPAQUE;
+            twd_gfx_set_scene_env(hw3d, &penv);
+            s_mgl.active_tex_unit_mask = 0u;
+            s_mgl.draw_elements_calls = 0u;
+            s_mgl.draw_elements_indices_total = 0u;
+            TWD_CHECK(twd_d3dmesh_draw_camera_gpu_mat(
+                hw3d, &bmesh, &ngpu, mats, 2u, k_ncam, 0.0f, 0.0f, 55.0f,
+                NULL, NULL, NULL, NULL, 0u, k_nwht) == 0);
+            TWD_CHECK(s_mgl.draw_elements_calls == 1u && s_mgl.draw_elements_indices_total == 3u);
+            TWD_CHECK((s_mgl.active_tex_unit_mask & 0x1Du) == 0x1Du); /* units 0, 2, 3, 4 */
+            TWD_CHECK(s_mgl.last_use_norm > 0.5f && s_mgl.last_use_ink > 0.5f &&
+                      s_mgl.last_use_detail > 0.5f);
+            TWD_CHECK(s_mgl.last_alpha_mode == (int32_t)TWD_BLEND_OPAQUE);
+
+            penv.render_pass = TWD_PASS_TRANSLUCENT;
+            twd_gfx_set_scene_env(hw3d, &penv);
+            s_mgl.saw_depth_mask_off = 0u;
+            s_mgl.draw_elements_calls = 0u;
+            s_mgl.draw_elements_indices_total = 0u;
+            TWD_CHECK(twd_d3dmesh_draw_camera_gpu_mat(
+                hw3d, &bmesh, &ngpu, mats, 2u, k_ncam, 0.0f, 0.0f, 55.0f,
+                NULL, NULL, NULL, NULL, 0u, k_nwht) == 0);
+            TWD_CHECK(s_mgl.draw_elements_calls == 1u && s_mgl.draw_elements_indices_total == 3u);
+            TWD_CHECK(s_mgl.last_alpha_mode == (int32_t)TWD_BLEND_TRANSLUCENT);
+            TWD_CHECK(s_mgl.saw_depth_mask_off >= 1u);
+            TWD_CHECK(s_mgl.last_use_norm < 0.5f && s_mgl.last_use_ink < 0.5f &&
+                      s_mgl.last_use_detail < 0.5f); /* <= 8x8 dummy maps skipped */
+
+            twd_gfx_set_scene_env(hw3d, NULL);
+            twd_gfx_texture_destroy(t_opq);
+            twd_gfx_texture_destroy(t_cut);
+            twd_gfx_texture_destroy(t_trs);
+            twd_gfx_texture_destroy(t_nrm);
+            twd_gfx_texture_destroy(t_ink);
+            twd_gfx_texture_destroy(t_det);
+            twd_gfx_texture_destroy(t_dmy);
+        }
+
+        twd_d3dmesh_gpu_free(&ngpu);
+        twd_gfx_device_destroy(hw3d);
+        TWD_CHECK(s_mgl.active_buffers == 0 && s_mgl.active_textures == 0 &&
+                  s_mgl.active_programs == 0 && s_mgl.active_vaos == 0);
+
+        /* 3. Software fallback verification for scene fog, clip planes, and unlit skybox mode */
+        {
+            twd_gfx_desc_t sw_f_d;
+            memset(&sw_f_d, 0, sizeof(sw_f_d));
+            sw_f_d.preferred_backend = TWD_GFX_BACKEND_NONE;
+            sw_f_d.width = 64u;
+            sw_f_d.height = 64u;
+            twd_gfx_device_t *sw = twd_gfx_device_create(&sw_f_d);
+            TWD_CHECK(sw != NULL);
+            static const float k_clr[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            static const float k_sw_cam[3] = {0.0f, 0.0f, 3.0f};
+            static const uint8_t k_sw_wht[4] = {255u, 255u, 255u, 255u};
+            twd_gfx_scene_env_t senv;
+            twd_gfx_get_scene_env(sw, &senv);
+            senv.fog_color[0] = 0.0f; senv.fog_color[1] = 1.0f; senv.fog_color[2] = 0.0f;
+            senv.fog_start = 1.0f; senv.fog_end = 2.5f; senv.fog_density = 0.0f;
+            senv.fog_max_opacity = 1.0f;
+            twd_gfx_set_scene_env(sw, &senv);
+            twd_gfx_clear(sw, k_clr, 1.0f, 0u);
+            TWD_CHECK(twd_d3dmesh_draw_camera_gpu(
+                sw, &nmesh, NULL, NULL, 0u, k_sw_cam, 0.0f, 0.0f, 55.0f,
+                NULL, NULL, NULL, NULL, 0u, k_sw_wht) == 0);
+            const uint8_t *bb = twd_gfx_backbuffer_data(sw, NULL, NULL, NULL);
+            TWD_CHECK(bb != NULL);
+            const uint8_t *mid = bb + ((32u * 64u + 19u) * 4u);
+            TWD_CHECK(mid[1] >= 240u && mid[0] < 20u); /* Green fog dominates distant quad */
+
+            /* Far clip culls object beyond far_clip */
+            senv.far_clip = 2.0f;
+            senv.fog_max_opacity = 0.0f;
+            twd_gfx_set_scene_env(sw, &senv);
+            twd_gfx_clear(sw, k_clr, 1.0f, 0u);
+            TWD_CHECK(twd_d3dmesh_draw_camera_gpu(
+                sw, &nmesh, NULL, NULL, 0u, k_sw_cam, 0.0f, 0.0f, 55.0f,
+                NULL, NULL, NULL, NULL, 0u, k_sw_wht) == 0);
+            TWD_CHECK(mid[0] == 0u && mid[1] == 0u && mid[2] == 0u);
+
+            /* Unlit sky mode draws full color with zero lights and bypasses clip culling */
+            senv.light_color[0] = 0.0f; senv.light_color[1] = 0.0f; senv.light_color[2] = 0.0f;
+            senv.ambient_sky[0] = 0.0f; senv.ambient_sky[1] = 0.0f; senv.ambient_sky[2] = 0.0f;
+            senv.ambient_ground[0] = 0.0f; senv.ambient_ground[1] = 0.0f; senv.ambient_ground[2] = 0.0f;
+            senv.far_clip = 100.0f;
+            senv.unlit = 1;
+            twd_gfx_set_scene_env(sw, &senv);
+            twd_gfx_clear(sw, k_clr, 1.0f, 0u);
+            TWD_CHECK(twd_d3dmesh_draw_camera_gpu(
+                sw, &nmesh, NULL, NULL, 0u, k_sw_cam, 0.0f, 0.0f, 55.0f,
+                NULL, NULL, NULL, NULL, 0u, k_sw_wht) == 0);
+            TWD_CHECK(mid[0] >= 250u && mid[1] >= 250u && mid[2] >= 250u);
+            twd_gfx_device_destroy(sw);
+        }
+    }
+
+#ifdef _WIN32
+    {
+        twd_window_t *hw_win = twd_window_create("TWD Hidden GL Check", 32, 32, 320, 240, TWD_WINDOW_NATIVE_GL);
+        TWD_CHECK(twd_window_is_valid(hw_win) == 1);
+        TWD_CHECK(twd_window_native_handle(hw_win) != NULL);
+        int hw_cw = 0, hw_ch = 0;
+        twd_window_get_client_rect(hw_win, &hw_cw, &hw_ch);
+        TWD_CHECK(hw_cw == 320 && hw_ch == 240);
+        twd_window_pump_events(hw_win);
+        twd_window_destroy(hw_win);
+    }
+#endif
+
+    /* Lua table method registration + value/closure invocation */
+    {
+        twd_lua_vm_t *tvm = twd_lua_vm_create();
+        TWD_CHECK(tvm != NULL);
+        TWD_CHECK(twd_lua_vm_set_table_cfunc(tvm, "Callback_Test", "Ping", NULL, NULL) == -1);
+        twd_lua_val_t fval;
+        memset(&fval, 0, sizeof(fval));
+        TWD_CHECK(twd_lua_vm_call_val(tvm, &fval, 0, NULL, NULL) == -1);
+        twd_lua_vm_destroy(tvm);
     }
 
     twd_platform_shutdown();

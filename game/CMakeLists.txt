@@ -14,3 +14,13 @@ add_library(twdgame SHARED
 )
 target_include_directories(twdgame PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(twdgame PUBLIC twdrt)
+
+if(NOT ANDROID)
+    add_library(twdgame_static STATIC
+        ${TWD_GAME_SOURCES}
+        ${CMAKE_CURRENT_SOURCE_DIR}/game_init.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/boot_runtime.c
+    )
+    target_include_directories(twdgame_static PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(twdgame_static PUBLIC twdrt)
+endif()

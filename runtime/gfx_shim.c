@@ -8,7 +8,9 @@
 #include <windows.h>
 #endif
 
+#include <math.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -106,6 +108,8 @@ struct twd_gfx_device {
     void (*gl_get_program_info_log)(uint32_t program, int32_t max_len, int32_t *len, char *log);
     const uint8_t *(*gl_get_string)(uint32_t name);
     uint32_t (*gl_get_error)(void);
+    void (*gl_read_pixels)(int32_t x, int32_t y, int32_t w, int32_t h,
+                           uint32_t format, uint32_t type, void *pixels);
     int32_t (*gl_get_attrib_location)(uint32_t program, const char *name);
     int32_t (*gl_get_uniform_location)(uint32_t program, const char *name);
     void (*gl_enable_vertex_attrib_array)(uint32_t index);
@@ -115,7 +119,12 @@ struct twd_gfx_device {
     void (*gl_uniform_1i)(int32_t location, int32_t v0);
     void (*gl_uniform_1f)(int32_t location, float v0);
     void (*gl_uniform_2f)(int32_t location, float v0, float v1);
+    void (*gl_uniform_3f)(int32_t location, float v0, float v1, float v2);
     void (*gl_uniform_4f)(int32_t location, float v0, float v1, float v2, float v3);
+    void (*gl_uniform_4fv)(int32_t location, int32_t count, const float *value);
+    void (*gl_uniform_matrix4fv)(int32_t location, int32_t count, uint8_t transpose, const float *value);
+    void (*gl_get_integer_v)(uint32_t pname, int32_t *params);
+    void (*gl_cull_face)(uint32_t mode);
     void (*gl_enable)(uint32_t cap);
     void (*gl_disable)(uint32_t cap);
     void (*gl_depth_func)(uint32_t func);
@@ -137,6 +146,42 @@ struct twd_gfx_device {
     uint32_t tri_gl_vbo;
     uint32_t tri_gl_vao;
     uint32_t tri_gl_white_tex;
+    uint32_t mesh3d_gl_program;
+    int32_t mesh3d_a_pos;
+    int32_t mesh3d_a_uv;
+    int32_t mesh3d_a_nrm;
+    int32_t mesh3d_a_tan;
+    int32_t mesh3d_a_bi;
+    int32_t mesh3d_a_bw;
+    int32_t mesh3d_u_model;
+    int32_t mesh3d_u_nrm_mat;
+    int32_t mesh3d_u_vp;
+    int32_t mesh3d_u_color;
+    int32_t mesh3d_u_tex;
+    int32_t mesh3d_u_use_tex;
+    int32_t mesh3d_u_norm_tex;
+    int32_t mesh3d_u_use_norm;
+    int32_t mesh3d_u_ink_tex;
+    int32_t mesh3d_u_use_ink;
+    int32_t mesh3d_u_detail_tex;
+    int32_t mesh3d_u_use_detail;
+    int32_t mesh3d_u_alpha_mode;
+    int32_t mesh3d_u_cam_pos;
+    int32_t mesh3d_u_use_skin;
+    int32_t mesh3d_u_bone_count;
+    int32_t mesh3d_u_bone_tex;
+    int32_t mesh3d_u_light_dir;
+    int32_t mesh3d_u_light_col;
+    int32_t mesh3d_u_amb_sky;
+    int32_t mesh3d_u_amb_gnd;
+    int32_t mesh3d_u_fog_col;
+    int32_t mesh3d_u_fog_params;
+    int32_t mesh3d_u_unlit;
+    twd_gfx_scene_env_t scene_env;
+    int mesh3d_pipeline_failed;
+    uint32_t mesh3d_gl_vao;
+    uint32_t mesh3d_bone_gl_tex;
+    float *mesh3d_bone_staging;
     uint32_t overlay_gl_tex;
     uint32_t overlay_tex_w;
     uint32_t overlay_tex_h;
@@ -212,6 +257,7 @@ struct twd_gfx_texture {
     uint32_t format;
     uint32_t row_pitch;
     uint32_t gl_handle;
+    uint32_t alpha_class;
     size_t byte_size;
     void *pixels;
 };
@@ -262,6 +308,7 @@ static void gfx_load_gl_procs_from_lib(
     typedef void (*gl_infolog_fn)(uint32_t, int32_t, int32_t *, char *);
     typedef const uint8_t *(*gl_str_fn)(uint32_t);
     typedef uint32_t (*gl_err_fn)(void);
+    typedef void (*gl_readpx_fn)(int32_t, int32_t, int32_t, int32_t, uint32_t, uint32_t, void *);
     typedef uint32_t (*gl_mk_prog_fn)(void);
     typedef void (*gl_attach_fn)(uint32_t, uint32_t);
     typedef int32_t (*gl_loc_fn)(uint32_t, const char *);
@@ -269,7 +316,11 @@ static void gfx_load_gl_procs_from_lib(
     typedef void (*gl_u1i_fn)(int32_t, int32_t);
     typedef void (*gl_u1f_fn)(int32_t, float);
     typedef void (*gl_u2f_fn)(int32_t, float, float);
+    typedef void (*gl_u3f_fn)(int32_t, float, float, float);
     typedef void (*gl_u4f_fn)(int32_t, float, float, float, float);
+    typedef void (*gl_u4fv_fn)(int32_t, int32_t, const float *);
+    typedef void (*gl_um4fv_fn)(int32_t, int32_t, uint8_t, const float *);
+    typedef void (*gl_getiv_fn)(uint32_t, int32_t *);
     typedef void (*gl_u8_fn)(uint8_t);
     typedef void (*gl_blend_fn)(uint32_t, uint32_t);
 
@@ -311,6 +362,7 @@ static void gfx_load_gl_procs_from_lib(
     dev->gl_get_program_info_log = (gl_infolog_fn)(uintptr_t)gfx_sym_resolve(lib, get_proc, "glGetProgramInfoLog");
     dev->gl_get_string = (gl_str_fn)(uintptr_t)gfx_sym_resolve(lib, get_proc, "glGetString");
     dev->gl_get_error = (gl_err_fn)(uintptr_t)gfx_sym_resolve(lib, get_proc, "glGetError");
+    dev->gl_read_pixels = (gl_readpx_fn)(uintptr_t)gfx_sym_resolve(lib, get_proc, "glReadPixels");
     dev->gl_get_attrib_location = (gl_loc_fn)(uintptr_t)gfx_sym_resolve(lib, get_proc, "glGetAttribLocation");
     dev->gl_get_uniform_location = (gl_loc_fn)(uintptr_t)gfx_sym_resolve(lib, get_proc, "glGetUniformLocation");
     dev->gl_enable_vertex_attrib_array = (gl_u32_fn)(uintptr_t)gfx_sym_resolve(lib, get_proc, "glEnableVertexAttribArray");
@@ -319,7 +371,12 @@ static void gfx_load_gl_procs_from_lib(
     dev->gl_uniform_1i = (gl_u1i_fn)(uintptr_t)gfx_sym_resolve(lib, get_proc, "glUniform1i");
     dev->gl_uniform_1f = (gl_u1f_fn)(uintptr_t)gfx_sym_resolve(lib, get_proc, "glUniform1f");
     dev->gl_uniform_2f = (gl_u2f_fn)(uintptr_t)gfx_sym_resolve(lib, get_proc, "glUniform2f");
+    dev->gl_uniform_3f = (gl_u3f_fn)(uintptr_t)gfx_sym_resolve(lib, get_proc, "glUniform3f");
     dev->gl_uniform_4f = (gl_u4f_fn)(uintptr_t)gfx_sym_resolve(lib, get_proc, "glUniform4f");
+    dev->gl_uniform_4fv = (gl_u4fv_fn)(uintptr_t)gfx_sym_resolve(lib, get_proc, "glUniform4fv");
+    dev->gl_uniform_matrix4fv = (gl_um4fv_fn)(uintptr_t)gfx_sym_resolve(lib, get_proc, "glUniformMatrix4fv");
+    dev->gl_get_integer_v = (gl_getiv_fn)(uintptr_t)gfx_sym_resolve(lib, get_proc, "glGetIntegerv");
+    dev->gl_cull_face = (gl_u32_fn)(uintptr_t)gfx_sym_resolve(lib, get_proc, "glCullFace");
     dev->gl_enable = (gl_u32_fn)(uintptr_t)gfx_sym_resolve(lib, get_proc, "glEnable");
     dev->gl_disable = (gl_u32_fn)(uintptr_t)gfx_sym_resolve(lib, get_proc, "glDisable");
     dev->gl_depth_func = (gl_u32_fn)(uintptr_t)gfx_sym_resolve(lib, get_proc, "glDepthFunc");
@@ -372,10 +429,87 @@ static int gfx_can_hw_triangles(const twd_gfx_device_t *dev) {
     return !dev->tri_pipeline_failed;
 }
 
+static int gfx_can_hw_mesh3d(const twd_gfx_device_t *dev) {
+    if (!gfx_can_hw_triangles(dev)) return 0;
+    if (!dev->gl_draw_elements || !dev->gl_uniform_matrix4fv ||
+        !dev->gl_uniform_4f || !dev->gl_uniform_1f || !dev->gl_active_texture) {
+        return 0;
+    }
+    return !dev->mesh3d_pipeline_failed;
+}
+
+int twd_gfx_has_hw_mesh3d(const twd_gfx_device_t *dev) {
+    return gfx_can_hw_mesh3d(dev);
+}
+
+static void gfx_default_scene_env(twd_gfx_scene_env_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->light_dir[0] = 0.45017f;
+    out->light_dir[1] = 0.72028f;
+    out->light_dir[2] = 0.53020f;
+    out->light_color[0] = 0.58f;
+    out->light_color[1] = 0.58f;
+    out->light_color[2] = 0.58f;
+    out->ambient_sky[0] = 0.44f;
+    out->ambient_sky[1] = 0.44f;
+    out->ambient_sky[2] = 0.44f;
+    out->ambient_ground[0] = 0.28f;
+    out->ambient_ground[1] = 0.28f;
+    out->ambient_ground[2] = 0.28f;
+    out->fog_start = 10.0f;
+    out->fog_end = 100.0f;
+    out->fog_density = 0.0f;
+    out->fog_max_opacity = 0.0f;
+    out->near_clip = 0.08f;
+    out->far_clip = 2000.0f;
+    out->unlit = 0;
+}
+
+void twd_gfx_set_scene_env(twd_gfx_device_t *dev, const twd_gfx_scene_env_t *env_or_null) {
+    if (!dev) return;
+    if (!env_or_null) {
+        gfx_default_scene_env(&dev->scene_env);
+        return;
+    }
+    twd_gfx_scene_env_t clean = *env_or_null;
+    float l2 = clean.light_dir[0] * clean.light_dir[0] +
+               clean.light_dir[1] * clean.light_dir[1] +
+               clean.light_dir[2] * clean.light_dir[2];
+    if (l2 > 1e-8f) {
+        float inv = 1.0f / sqrtf(l2);
+        clean.light_dir[0] *= inv;
+        clean.light_dir[1] *= inv;
+        clean.light_dir[2] *= inv;
+    } else {
+        clean.light_dir[0] = 0.45017f;
+        clean.light_dir[1] = 0.72028f;
+        clean.light_dir[2] = 0.53020f;
+    }
+    if (clean.fog_max_opacity < 0.0f) clean.fog_max_opacity = 0.0f;
+    if (clean.fog_max_opacity > 1.0f) clean.fog_max_opacity = 1.0f;
+    if (clean.fog_density < 0.0f) clean.fog_density = 0.0f;
+    if (clean.fog_end <= clean.fog_start) clean.fog_end = clean.fog_start + 1.0f;
+    if (clean.near_clip <= 0.0f) clean.near_clip = 0.08f;
+    if (clean.far_clip <= clean.near_clip + 1.0f) clean.far_clip = 2000.0f;
+    clean.unlit = clean.unlit ? 1 : 0;
+    dev->scene_env = clean;
+}
+
+void twd_gfx_get_scene_env(const twd_gfx_device_t *dev, twd_gfx_scene_env_t *out_env) {
+    if (!out_env) return;
+    if (!dev) {
+        gfx_default_scene_env(out_env);
+        return;
+    }
+    *out_env = dev->scene_env;
+}
+
 twd_gfx_device_t *twd_gfx_device_create(const twd_gfx_desc_t *desc) {
     twd_gfx_device_t *dev = (twd_gfx_device_t *)calloc(1, sizeof(*dev));
     if (!dev) return NULL;
     dev->refs = 1;
+    gfx_default_scene_env(&dev->scene_env);
     int pref = desc ? desc->preferred_backend : -1;
     dev->backend = twd_gfx_select_backend(pref);
     dev->native_window = desc ? desc->native_window : NULL;
@@ -538,7 +672,7 @@ twd_gfx_device_t *twd_gfx_device_create(const twd_gfx_desc_t *desc) {
             dev->wgl_delete_context = wglDel;
             dev->wgl_make_current = wglCur;
 
-            if (dev->native_window && !twd_window_is_valid((const twd_window_t *)dev->native_window)) {
+            if (dev->native_window) {
                 dev->win_user_lib = twd_dynlib_open("user32.dll");
                 dev->win_gdi_lib = twd_dynlib_open("gdi32.dll");
                 typedef BOOL (WINAPI *is_win_fn)(HWND);
@@ -682,6 +816,19 @@ int twd_gfx_attach_gl_procs(
         dev->gl_delete_textures(1, &dev->overlay_gl_tex);
         dev->overlay_gl_tex = 0u;
     }
+    if (dev->mesh3d_gl_program && dev->gl_delete_program) {
+        dev->gl_delete_program(dev->mesh3d_gl_program);
+        dev->mesh3d_gl_program = 0u;
+    }
+    if (dev->mesh3d_gl_vao && dev->gl_delete_vertex_arrays) {
+        dev->gl_delete_vertex_arrays(1, &dev->mesh3d_gl_vao);
+        dev->mesh3d_gl_vao = 0u;
+    }
+    if (dev->mesh3d_bone_gl_tex && dev->gl_delete_textures) {
+        dev->gl_delete_textures(1, &dev->mesh3d_bone_gl_tex);
+        dev->mesh3d_bone_gl_tex = 0u;
+    }
+    dev->mesh3d_pipeline_failed = 0;
     if (dev->glyph_atlas_tex) {
         twd_gfx_texture_destroy(dev->glyph_atlas_tex);
         dev->glyph_atlas_tex = NULL;
@@ -689,6 +836,8 @@ int twd_gfx_attach_gl_procs(
     free(dev->glyph_slots);
     dev->glyph_slots = NULL;
     dev->glyph_slot_count = 0u;
+    free(dev->mesh3d_bone_staging);
+    dev->mesh3d_bone_staging = NULL;
     dev->tri_pipeline_failed = 0;
 
     dev->gl_viewport = procs->glViewport;
@@ -728,7 +877,12 @@ int twd_gfx_attach_gl_procs(
     dev->gl_uniform_1i = procs->glUniform1i;
     dev->gl_uniform_1f = procs->glUniform1f;
     dev->gl_uniform_2f = procs->glUniform2f;
+    dev->gl_uniform_3f = procs->glUniform3f;
     dev->gl_uniform_4f = procs->glUniform4f;
+    dev->gl_uniform_4fv = procs->glUniform4fv;
+    dev->gl_uniform_matrix4fv = procs->glUniformMatrix4fv;
+    dev->gl_get_integer_v = procs->glGetIntegerv;
+    dev->gl_cull_face = procs->glCullFace;
     dev->gl_enable = procs->glEnable;
     dev->gl_disable = procs->glDisable;
     dev->gl_depth_func = procs->glDepthFunc;
@@ -816,6 +970,19 @@ void twd_gfx_device_destroy(twd_gfx_device_t *dev) {
         dev->gl_delete_textures(1, &dev->overlay_gl_tex);
         dev->overlay_gl_tex = 0u;
     }
+    if (dev->mesh3d_gl_program && dev->gl_delete_program) {
+        dev->gl_delete_program(dev->mesh3d_gl_program);
+        dev->mesh3d_gl_program = 0u;
+    }
+    if (dev->mesh3d_gl_vao && dev->gl_delete_vertex_arrays) {
+        dev->gl_delete_vertex_arrays(1, &dev->mesh3d_gl_vao);
+        dev->mesh3d_gl_vao = 0u;
+    }
+    if (dev->mesh3d_bone_gl_tex && dev->gl_delete_textures) {
+        dev->gl_delete_textures(1, &dev->mesh3d_bone_gl_tex);
+        dev->mesh3d_bone_gl_tex = 0u;
+    }
+    dev->mesh3d_pipeline_failed = 0;
     if (dev->glyph_atlas_tex) {
         twd_gfx_texture_destroy(dev->glyph_atlas_tex);
         dev->glyph_atlas_tex = NULL;
@@ -823,6 +990,8 @@ void twd_gfx_device_destroy(twd_gfx_device_t *dev) {
     free(dev->glyph_slots);
     dev->glyph_slots = NULL;
     dev->glyph_slot_count = 0u;
+    free(dev->mesh3d_bone_staging);
+    dev->mesh3d_bone_staging = NULL;
     if (dev->gl_active_program && dev->gl_delete_program) {
         dev->gl_delete_program(dev->gl_active_program);
         dev->gl_active_program = 0u;
@@ -1096,6 +1265,14 @@ void twd_gfx_texture_get_size(const twd_gfx_texture_t *tex, uint32_t *out_w, uin
     if (out_h) *out_h = tex ? tex->height : 0u;
 }
 
+void twd_gfx_texture_set_alpha_class(twd_gfx_texture_t *tex, uint32_t alpha_class) {
+    if (tex) tex->alpha_class = alpha_class;
+}
+
+uint32_t twd_gfx_texture_get_alpha_class(const twd_gfx_texture_t *tex) {
+    return tex ? tex->alpha_class : TWD_BLEND_OPAQUE;
+}
+
 void twd_gfx_texture_destroy(twd_gfx_texture_t *tex) {
     if (!tex) return;
     if (tex->gl_handle && tex->dev && tex->dev->gl_delete_textures) {
@@ -1213,6 +1390,38 @@ const uint8_t *twd_gfx_backbuffer_data(
     return dev->backbuffer;
 }
 
+static void gfx_flush_hw_triangles(twd_gfx_device_t *dev);
+
+int twd_gfx_readback_rgba(
+    twd_gfx_device_t *dev, uint8_t *out_rgba, uint32_t width, uint32_t height) {
+    if (!dev || !out_rgba || width == 0u || height == 0u) return -1;
+    if (width != dev->width || height != dev->height) return -1;
+    if (gfx_is_gl_active(dev) && dev->gl_read_pixels) {
+        if (gfx_can_hw_triangles(dev)) {
+            gfx_flush_hw_triangles(dev);
+        }
+        dev->gl_read_pixels(0, 0, (int32_t)width, (int32_t)height, 0x1908u, 0x1401u, out_rgba);
+        size_t row_bytes = (size_t)width * 4u;
+        uint8_t *tmp = (uint8_t *)malloc(row_bytes);
+        if (tmp) {
+            for (uint32_t y = 0u; y < height / 2u; ++y) {
+                uint8_t *r0 = out_rgba + (size_t)y * row_bytes;
+                uint8_t *r1 = out_rgba + (size_t)(height - 1u - y) * row_bytes;
+                memcpy(tmp, r0, row_bytes);
+                memcpy(r0, r1, row_bytes);
+                memcpy(r1, tmp, row_bytes);
+            }
+            free(tmp);
+        }
+        return 0;
+    }
+    if (!dev->backbuffer || dev->backbuffer_size < (size_t)width * (size_t)height * 4u) {
+        return -1;
+    }
+    memcpy(out_rgba, dev->backbuffer, (size_t)width * (size_t)height * 4u);
+    return 0;
+}
+
 static int gfx_queue_hw_triangle(
     twd_gfx_device_t *dev,
     const twd_gfx_texture_t *tex_or_null,
@@ -1260,6 +1469,67 @@ static int gfx_queue_hw_triangle(
     b->gl_tex = gl_tex;
     b->use_z = uz;
     return 0;
+}
+
+static uint32_t gfx_link_gl_program(
+    twd_gfx_device_t *dev, const char *vs_src, const char *fs_src) {
+    if (!dev || !vs_src || !fs_src) return 0u;
+    uint32_t vs = twd_gfx_gl_compile_glsl(dev, TWD_SHADER_STAGE_VS, vs_src);
+    uint32_t fs = twd_gfx_gl_compile_glsl(dev, TWD_SHADER_STAGE_PS, fs_src);
+    if (!vs || !fs) {
+        if (vs && dev->gl_delete_shader) dev->gl_delete_shader(vs);
+        if (fs && dev->gl_delete_shader) dev->gl_delete_shader(fs);
+        return 0u;
+    }
+    uint32_t prog = dev->gl_create_program();
+    if (!prog) {
+        if (dev->gl_delete_shader) {
+            dev->gl_delete_shader(vs);
+            dev->gl_delete_shader(fs);
+        }
+        return 0u;
+    }
+    dev->gl_attach_shader(prog, vs);
+    dev->gl_attach_shader(prog, fs);
+    dev->gl_link_program(prog);
+    if (dev->gl_delete_shader) {
+        dev->gl_delete_shader(vs);
+        dev->gl_delete_shader(fs);
+    }
+    if (dev->gl_get_program_iv) {
+        int32_t ok = 1;
+        dev->gl_get_program_iv(prog, 0x8B82u, &ok); /* GL_LINK_STATUS */
+        if (!ok) {
+            char msg[256];
+            msg[0] = '\0';
+            if (dev->gl_get_program_info_log) {
+                int32_t llen = 0;
+                dev->gl_get_program_info_log(prog, (int32_t)sizeof(msg) - 1, &llen, msg);
+                msg[sizeof(msg) - 1u] = '\0';
+            }
+            twd_log("TWD-Final", "GLSL program link failed: %s", msg);
+            if (dev->gl_delete_program) dev->gl_delete_program(prog);
+            return 0u;
+        }
+    }
+    return prog;
+}
+
+static uint32_t ensure_buf_gl_handle(twd_gfx_device_t *dev, const twd_gfx_buffer_t *cbuf) {
+    if (!dev || !cbuf) return 0u;
+    twd_gfx_buffer_t *buf = (twd_gfx_buffer_t *)(uintptr_t)cbuf;
+    if (buf->gl_handle != 0u) return buf->gl_handle;
+    if (!gfx_is_gl_active(dev) || !dev->gl_gen_buffers ||
+        !dev->gl_bind_buffer || !dev->gl_buffer_data) {
+        return 0u;
+    }
+    uint32_t tgt = buf_kind_to_gl_target(buf->kind);
+    dev->gl_gen_buffers(1, &buf->gl_handle);
+    if (buf->gl_handle) {
+        dev->gl_bind_buffer(tgt, buf->gl_handle);
+        dev->gl_buffer_data(tgt, (ptrdiff_t)buf->byte_size, buf->staging, 0x88E4u); /* GL_STATIC_DRAW */
+    }
+    return buf->gl_handle;
 }
 
 static int ensure_hw_tri_pipeline(twd_gfx_device_t *dev) {
@@ -1338,46 +1608,10 @@ static int ensure_hw_tri_pipeline(twd_gfx_device_t *dev) {
 
     const char *vs_src = dev->is_gles ? k_es3_vs : k_gl120_vs;
     const char *fs_src = dev->is_gles ? k_es3_fs : k_gl120_fs;
-    uint32_t vs = twd_gfx_gl_compile_glsl(dev, TWD_SHADER_STAGE_VS, vs_src);
-    uint32_t fs = twd_gfx_gl_compile_glsl(dev, TWD_SHADER_STAGE_PS, fs_src);
-    if (!vs || !fs) {
-        if (vs && dev->gl_delete_shader) dev->gl_delete_shader(vs);
-        if (fs && dev->gl_delete_shader) dev->gl_delete_shader(fs);
-        dev->tri_pipeline_failed = 1;
-        return -1;
-    }
-    uint32_t prog = dev->gl_create_program();
+    uint32_t prog = gfx_link_gl_program(dev, vs_src, fs_src);
     if (!prog) {
-        if (dev->gl_delete_shader) {
-            dev->gl_delete_shader(vs);
-            dev->gl_delete_shader(fs);
-        }
         dev->tri_pipeline_failed = 1;
         return -1;
-    }
-    dev->gl_attach_shader(prog, vs);
-    dev->gl_attach_shader(prog, fs);
-    dev->gl_link_program(prog);
-    if (dev->gl_delete_shader) {
-        dev->gl_delete_shader(vs);
-        dev->gl_delete_shader(fs);
-    }
-    if (dev->gl_get_program_iv) {
-        int32_t ok = 1;
-        dev->gl_get_program_iv(prog, 0x8B82u, &ok); /* GL_LINK_STATUS */
-        if (!ok) {
-            char msg[256];
-            msg[0] = '\0';
-            if (dev->gl_get_program_info_log) {
-                int32_t llen = 0;
-                dev->gl_get_program_info_log(prog, (int32_t)sizeof(msg) - 1, &llen, msg);
-                msg[sizeof(msg) - 1u] = '\0';
-            }
-            twd_log("TWD-Final", "GLSL program link failed: %s", msg);
-            if (dev->gl_delete_program) dev->gl_delete_program(prog);
-            dev->tri_pipeline_failed = 1;
-            return -1;
-        }
     }
 
     dev->tri_gl_program = prog;
@@ -1414,6 +1648,261 @@ static int ensure_hw_tri_pipeline(twd_gfx_device_t *dev) {
 #ifdef __ANDROID__
     twd_log("TWD-Final", "GLES3 tri pipeline ready: prog=%u vbo=%u white_tex=%u",
             dev->tri_gl_program, dev->tri_gl_vbo, dev->tri_gl_white_tex);
+#endif
+    return 0;
+}
+
+static int ensure_hw_mesh3d_pipeline(twd_gfx_device_t *dev) {
+    if (!dev || !gfx_can_hw_mesh3d(dev)) return -1;
+    if (dev->mesh3d_gl_program != 0u && dev->mesh3d_bone_gl_tex != 0u) return 0;
+    if (ensure_hw_tri_pipeline(dev) != 0) {
+        dev->mesh3d_pipeline_failed = 1;
+        return -1;
+    }
+
+    static const char k_m3d_vs_body[] =
+        "in vec3 a_pos;\n"
+        "in vec2 a_uv;\n"
+        "in vec3 a_nrm;\n"
+        "in vec4 a_tan;\n"
+        "in vec4 a_bone_idx;\n"
+        "in vec4 a_bone_w;\n"
+        "uniform mat4 u_model;\n"
+        "uniform mat4 u_nrm_mat;\n"
+        "uniform mat4 u_vp;\n"
+        "uniform float u_use_skin;\n"
+        "uniform float u_bone_count;\n"
+        "uniform sampler2D u_bone_tex;\n"
+        "out vec2 v_uv;\n"
+        "out vec3 v_world_pos;\n"
+        "out vec3 v_world_n;\n"
+        "out vec4 v_world_t;\n"
+        "out float v_view_depth;\n"
+        "void main() {\n"
+        "    vec3 pos = a_pos;\n"
+        "    vec3 nrm = a_nrm;\n"
+        "    vec3 tan3 = a_tan.xyz;\n"
+        "    if (u_use_skin > 0.5) {\n"
+        "        vec3 sp = vec3(0.0);\n"
+        "        vec3 sn = vec3(0.0);\n"
+        "        vec3 st = vec3(0.0);\n"
+        "        float wsum = 0.0;\n"
+        "        int maxb = int(u_bone_count + 0.5);\n"
+        "        for (int k = 0; k < 4; ++k) {\n"
+        "            float w = a_bone_w[k];\n"
+        "            if (w > 0.00001) {\n"
+        "                int bi = int(a_bone_idx[k] + 0.5);\n"
+        "                if (bi >= 0 && bi < maxb) {\n"
+        "                    vec4 r0 = texelFetch(u_bone_tex, ivec2(0, bi), 0);\n"
+        "                    vec4 r1 = texelFetch(u_bone_tex, ivec2(1, bi), 0);\n"
+        "                    vec4 r2 = texelFetch(u_bone_tex, ivec2(2, bi), 0);\n"
+        "                    vec4 p4 = vec4(a_pos, 1.0);\n"
+        "                    sp += w * vec3(dot(r0, p4), dot(r1, p4), dot(r2, p4));\n"
+        "                    sn += w * vec3(dot(r0.xyz, a_nrm), dot(r1.xyz, a_nrm), dot(r2.xyz, a_nrm));\n"
+        "                    st += w * vec3(dot(r0.xyz, a_tan.xyz), dot(r1.xyz, a_tan.xyz), dot(r2.xyz, a_tan.xyz));\n"
+        "                } else {\n"
+        "                    sp += w * a_pos;\n"
+        "                    sn += w * a_nrm;\n"
+        "                    st += w * a_tan.xyz;\n"
+        "                }\n"
+        "                wsum += w;\n"
+        "            }\n"
+        "        }\n"
+        "        if (wsum > 0.00001) {\n"
+        "            pos = sp / wsum;\n"
+        "            nrm = sn;\n"
+        "            tan3 = st;\n"
+        "        }\n"
+        "    }\n"
+        "    vec4 wp = u_model * vec4(pos, 1.0);\n"
+        "    v_world_pos = wp.xyz;\n"
+        "    gl_Position = u_vp * wp;\n"
+        "    v_view_depth = max(gl_Position.w, 0.0);\n"
+        "    vec3 wn = (u_nrm_mat * vec4(nrm, 0.0)).xyz;\n"
+        "    v_world_n = (dot(wn, wn) > 1e-6) ? normalize(wn) : vec3(0.0, 1.0, 0.0);\n"
+        "    vec3 wt = (u_model * vec4(tan3, 0.0)).xyz;\n"
+        "    v_world_t = vec4((dot(wt, wt) > 1e-6) ? normalize(wt) : vec3(1.0, 0.0, 0.0), a_tan.w);\n"
+        "    v_uv = a_uv;\n"
+        "}\n";
+    static const char k_m3d_fs_body[] =
+        "in vec2 v_uv;\n"
+        "in vec3 v_world_pos;\n"
+        "in vec3 v_world_n;\n"
+        "in vec4 v_world_t;\n"
+        "in float v_view_depth;\n"
+        "uniform sampler2D u_tex;\n"
+        "uniform float u_use_tex;\n"
+        "uniform sampler2D u_norm_tex;\n"
+        "uniform float u_use_norm;\n"
+        "uniform sampler2D u_ink_tex;\n"
+        "uniform float u_use_ink;\n"
+        "uniform sampler2D u_detail_tex;\n"
+        "uniform float u_use_detail;\n"
+        "uniform float u_alpha_mode;\n"
+        "uniform vec3 u_cam_pos;\n"
+        "uniform vec4 u_color;\n"
+        "uniform vec3 u_light_dir;\n"
+        "uniform vec3 u_light_col;\n"
+        "uniform vec3 u_amb_sky;\n"
+        "uniform vec3 u_amb_gnd;\n"
+        "uniform vec3 u_fog_col;\n"
+        "uniform vec4 u_fog_params;\n"
+        "uniform float u_unlit;\n"
+        "out vec4 o_frag;\n"
+        "void main() {\n"
+        "    vec4 tex_c = (u_use_tex > 0.5) ? texture(u_tex, v_uv) : vec4(1.0);\n"
+        "    vec3 base_rgb = u_color.rgb * tex_c.rgb;\n"
+        "    float alpha = u_color.a * tex_c.a;\n"
+        "    if (u_alpha_mode > 0.5 && u_alpha_mode < 1.5) {\n"
+        "        if (u_use_tex > 0.5 && alpha <= 0.35) discard;\n"
+        "    } else if (u_alpha_mode < 0.5) {\n"
+        "        if (u_use_tex > 0.5 && alpha <= 0.15) discard;\n"
+        "    }\n"
+        "    if (alpha <= 0.002) discard;\n"
+        "    vec3 lit_rgb;\n"
+        "    if (u_unlit > 0.5) {\n"
+        "        lit_rgb = base_rgb;\n"
+        "    } else {\n"
+        "        vec3 geom_n = (dot(v_world_n, v_world_n) > 1e-6) ? normalize(v_world_n) : vec3(0.0, 1.0, 0.0);\n"
+        "        vec3 n = geom_n;\n"
+        "        if (u_use_norm > 0.5) {\n"
+        "            vec2 nxy = texture(u_norm_tex, v_uv).xy * 2.0 - 1.0;\n"
+        "            float nz = sqrt(max(1.0 - dot(nxy, nxy), 0.0));\n"
+        "            vec3 tr = v_world_t.xyz;\n"
+        "            if (dot(tr, tr) > 1e-6) {\n"
+        "                vec3 t = tr - geom_n * dot(geom_n, tr);\n"
+        "                if (dot(t, t) > 1e-6) {\n"
+        "                    t = normalize(t);\n"
+        "                    vec3 b = cross(geom_n, t) * (v_world_t.w < 0.0 ? -1.0 : 1.0);\n"
+        "                    n = normalize(t * nxy.x + b * nxy.y + geom_n * nz);\n"
+        "                }\n"
+        "            }\n"
+        "        }\n"
+        "        vec3 ldir = (dot(u_light_dir, u_light_dir) > 1e-6) ? normalize(u_light_dir) : vec3(0.45017, 0.72028, 0.53020);\n"
+        "        float ndotl = max(dot(n, ldir), 0.0);\n"
+        "        float toon_l = mix(ndotl, smoothstep(0.14, 0.62, ndotl), 0.45);\n"
+        "        float hemi = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);\n"
+        "        vec3 shade = clamp(mix(u_amb_gnd, u_amb_sky, hemi) + u_light_col * toon_l, vec3(0.05), vec3(1.25));\n"
+        "        lit_rgb = base_rgb * shade;\n"
+        "        if (u_use_detail > 0.5) {\n"
+        "            float det = texture(u_detail_tex, v_uv * 2.0).r;\n"
+        "            lit_rgb *= (0.90 + 0.20 * det);\n"
+        "        }\n"
+        "        vec3 vdir = u_cam_pos - v_world_pos;\n"
+        "        float vlen2 = dot(vdir, vdir);\n"
+        "        if (vlen2 > 1e-6) vdir *= inversesqrt(vlen2);\n"
+        "        else vdir = vec3(0.0, 0.0, 1.0);\n"
+        "        if (u_alpha_mode < 1.5) {\n"
+        "            if (u_use_ink > 0.5) {\n"
+        "                float ink_v = texture(u_ink_tex, v_uv).r;\n"
+        "                float ink_w = mix(0.22, 0.68, 1.0 - toon_l);\n"
+        "                lit_rgb *= (1.0 - ink_v * ink_w * 0.65);\n"
+        "            }\n"
+        "            float fres = 1.0 - max(dot(geom_n, vdir), 0.0);\n"
+        "            float sil = smoothstep(0.76, 0.94, fres);\n"
+        "            lit_rgb *= (1.0 - 0.52 * sil * (0.45 + 0.55 * (1.0 - toon_l)));\n"
+        "        } else {\n"
+        "            float gf = pow(clamp(1.0 - max(dot(n, vdir), 0.0), 0.0, 1.0), 2.5);\n"
+        "            lit_rgb += u_light_col * (0.18 + 0.42 * gf);\n"
+        "            alpha = clamp(alpha + 0.12 * gf, 0.0, 0.95);\n"
+        "        }\n"
+        "    }\n"
+        "    float fog_max = u_fog_params.w;\n"
+        "    if (fog_max > 0.0001) {\n"
+        "        float d = max(v_view_depth - u_fog_params.x, 0.0);\n"
+        "        float fog_f = (u_fog_params.z > 0.0001)\n"
+        "            ? (1.0 - exp(-u_fog_params.z * d))\n"
+        "            : (d / max(u_fog_params.y - u_fog_params.x, 0.001));\n"
+        "        float eff_max = (u_unlit > 0.5) ? (fog_max * 0.35) : fog_max;\n"
+        "        fog_f = clamp(fog_f, 0.0, 1.0) * eff_max;\n"
+        "        lit_rgb = mix(lit_rgb, u_fog_col, fog_f);\n"
+        "    }\n"
+        "    o_frag = vec4(lit_rgb, alpha);\n"
+        "}\n";
+
+    char vs_buf[sizeof(k_m3d_vs_body) + 64];
+    char fs_buf[sizeof(k_m3d_fs_body) + 64];
+    const char *vs_hdr = dev->is_gles
+        ? "#version 300 es\nprecision highp float;\n"
+        : "#version 130\n";
+    const char *fs_hdr = dev->is_gles
+        ? "#version 300 es\nprecision mediump float;\n"
+        : "#version 130\n";
+    snprintf(vs_buf, sizeof(vs_buf), "%s%s", vs_hdr, k_m3d_vs_body);
+    snprintf(fs_buf, sizeof(fs_buf), "%s%s", fs_hdr, k_m3d_fs_body);
+
+    uint32_t prog = gfx_link_gl_program(dev, vs_buf, fs_buf);
+    if (!prog) {
+        dev->mesh3d_pipeline_failed = 1;
+        return -1;
+    }
+
+    dev->mesh3d_gl_program = prog;
+    dev->mesh3d_a_pos = dev->gl_get_attrib_location(prog, "a_pos");
+    dev->mesh3d_a_uv = dev->gl_get_attrib_location(prog, "a_uv");
+    dev->mesh3d_a_nrm = dev->gl_get_attrib_location(prog, "a_nrm");
+    dev->mesh3d_a_tan = dev->gl_get_attrib_location(prog, "a_tan");
+    dev->mesh3d_a_bi = dev->gl_get_attrib_location(prog, "a_bone_idx");
+    dev->mesh3d_a_bw = dev->gl_get_attrib_location(prog, "a_bone_w");
+    dev->mesh3d_u_model = dev->gl_get_uniform_location(prog, "u_model");
+    dev->mesh3d_u_nrm_mat = dev->gl_get_uniform_location(prog, "u_nrm_mat");
+    dev->mesh3d_u_vp = dev->gl_get_uniform_location(prog, "u_vp");
+    dev->mesh3d_u_color = dev->gl_get_uniform_location(prog, "u_color");
+    dev->mesh3d_u_tex = dev->gl_get_uniform_location(prog, "u_tex");
+    dev->mesh3d_u_use_tex = dev->gl_get_uniform_location(prog, "u_use_tex");
+    dev->mesh3d_u_norm_tex = dev->gl_get_uniform_location(prog, "u_norm_tex");
+    dev->mesh3d_u_use_norm = dev->gl_get_uniform_location(prog, "u_use_norm");
+    dev->mesh3d_u_ink_tex = dev->gl_get_uniform_location(prog, "u_ink_tex");
+    dev->mesh3d_u_use_ink = dev->gl_get_uniform_location(prog, "u_use_ink");
+    dev->mesh3d_u_detail_tex = dev->gl_get_uniform_location(prog, "u_detail_tex");
+    dev->mesh3d_u_use_detail = dev->gl_get_uniform_location(prog, "u_use_detail");
+    dev->mesh3d_u_alpha_mode = dev->gl_get_uniform_location(prog, "u_alpha_mode");
+    dev->mesh3d_u_cam_pos = dev->gl_get_uniform_location(prog, "u_cam_pos");
+    dev->mesh3d_u_use_skin = dev->gl_get_uniform_location(prog, "u_use_skin");
+    dev->mesh3d_u_bone_count = dev->gl_get_uniform_location(prog, "u_bone_count");
+    dev->mesh3d_u_bone_tex = dev->gl_get_uniform_location(prog, "u_bone_tex");
+    dev->mesh3d_u_light_dir = dev->gl_get_uniform_location(prog, "u_light_dir");
+    dev->mesh3d_u_light_col = dev->gl_get_uniform_location(prog, "u_light_col");
+    dev->mesh3d_u_amb_sky = dev->gl_get_uniform_location(prog, "u_amb_sky");
+    dev->mesh3d_u_amb_gnd = dev->gl_get_uniform_location(prog, "u_amb_gnd");
+    dev->mesh3d_u_fog_col = dev->gl_get_uniform_location(prog, "u_fog_col");
+    dev->mesh3d_u_fog_params = dev->gl_get_uniform_location(prog, "u_fog_params");
+    dev->mesh3d_u_unlit = dev->gl_get_uniform_location(prog, "u_unlit");
+
+    if (dev->gl_gen_vertex_arrays && !dev->mesh3d_gl_vao) {
+        dev->gl_gen_vertex_arrays(1, &dev->mesh3d_gl_vao);
+    }
+    if (!dev->mesh3d_bone_staging) {
+        dev->mesh3d_bone_staging = (float *)calloc(TWD_SKEL_MAX_BONES * 12u, sizeof(float));
+        if (!dev->mesh3d_bone_staging) {
+            dev->mesh3d_pipeline_failed = 1;
+            return -1;
+        }
+    }
+    if (!dev->mesh3d_bone_gl_tex) {
+        dev->gl_gen_textures(1, &dev->mesh3d_bone_gl_tex);
+        if (dev->mesh3d_bone_gl_tex) {
+            dev->gl_active_texture(0x84C1u); /* GL_TEXTURE1 */
+            dev->gl_bind_texture(0x0DE1u, dev->mesh3d_bone_gl_tex);
+            if (dev->gl_tex_parameter_i) {
+                dev->gl_tex_parameter_i(0x0DE1u, 0x2801u, 0x2600); /* GL_NEAREST */
+                dev->gl_tex_parameter_i(0x0DE1u, 0x2800u, 0x2600);
+                dev->gl_tex_parameter_i(0x0DE1u, 0x2802u, 0x812F); /* GL_CLAMP_TO_EDGE */
+                dev->gl_tex_parameter_i(0x0DE1u, 0x2803u, 0x812F);
+            }
+            dev->gl_tex_image_2d(0x0DE1u, 0, 0x8814 /* GL_RGBA32F */,
+                                 3, (int32_t)TWD_SKEL_MAX_BONES, 0,
+                                 0x1908u, 0x1406u /* GL_FLOAT */, dev->mesh3d_bone_staging);
+            dev->gl_active_texture(0x84C0u); /* GL_TEXTURE0 */
+        }
+    }
+    if (!dev->mesh3d_bone_gl_tex) {
+        dev->mesh3d_pipeline_failed = 1;
+        return -1;
+    }
+#ifdef __ANDROID__
+    twd_log("TWD-Final", "GLES3 mesh3d pipeline ready: prog=%u bone_tex=%u",
+            dev->mesh3d_gl_program, dev->mesh3d_bone_gl_tex);
 #endif
     return 0;
 }
@@ -1520,6 +2009,254 @@ static void gfx_flush_hw_triangles(twd_gfx_device_t *dev) {
     dev->hw_tri_verts_submitted += dev->gpu_tri_vert_count;
     dev->gpu_tri_vert_count = 0u;
     dev->gpu_tri_batch_count = 0u;
+}
+
+int twd_gfx_draw_mesh3d_batches(
+    twd_gfx_device_t *dev,
+    const twd_gfx_buffer_t *vb3d,
+    const twd_gfx_buffer_t *ib,
+    uint32_t index_stride,
+    const twd_gfx_mesh3d_batch_t *batches,
+    uint32_t batch_count,
+    const float model_mat_col[16],
+    const float normal_mat_col[16],
+    const float view_proj_col[16],
+    const float *skin_palette_row4x4_or_null,
+    uint32_t skin_bone_count,
+    const uint8_t rgba[4]) {
+    if (!dev || !vb3d || !ib || !batches || batch_count == 0u ||
+        !model_mat_col || !normal_mat_col || !view_proj_col ||
+        (index_stride != 2u && index_stride != 4u)) {
+        return -1;
+    }
+    if (!gfx_can_hw_mesh3d(dev)) return -1;
+
+    gfx_flush_hw_triangles(dev);
+    if (ensure_hw_mesh3d_pipeline(dev) != 0) return -1;
+
+    uint32_t gl_vb = ensure_buf_gl_handle(dev, vb3d);
+    uint32_t gl_ib = ensure_buf_gl_handle(dev, ib);
+    if (!gl_vb || !gl_ib) return -1;
+
+    if (dev->gl_viewport) {
+        dev->gl_viewport(0, 0, (int32_t)dev->width, (int32_t)dev->height);
+    }
+    dev->gl_disable(0x0B44u); /* GL_CULL_FACE */
+    dev->gl_disable(0x0C11u); /* GL_SCISSOR_TEST */
+    dev->gl_enable(0x0BE2u);  /* GL_BLEND */
+    dev->gl_blend_func(0x0302u, 0x0303u); /* GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA */
+    dev->gl_enable(0x0B71u);  /* GL_DEPTH_TEST */
+    dev->gl_depth_func(0x0203u); /* GL_LEQUAL */
+    dev->gl_depth_mask(1u);
+
+    dev->gl_use_program(dev->mesh3d_gl_program);
+    if (dev->mesh3d_u_model >= 0) {
+        dev->gl_uniform_matrix4fv(dev->mesh3d_u_model, 1, 0u, model_mat_col);
+    }
+    if (dev->mesh3d_u_nrm_mat >= 0) {
+        dev->gl_uniform_matrix4fv(dev->mesh3d_u_nrm_mat, 1, 0u, normal_mat_col);
+    }
+    if (dev->mesh3d_u_vp >= 0) {
+        dev->gl_uniform_matrix4fv(dev->mesh3d_u_vp, 1, 0u, view_proj_col);
+    }
+    static const uint8_t k_def_rgba[4] = {255u, 255u, 255u, 255u};
+    const uint8_t *tint = rgba ? rgba : k_def_rgba;
+    if (dev->mesh3d_u_color >= 0) {
+        dev->gl_uniform_4f(dev->mesh3d_u_color,
+                           (float)tint[0] / 255.0f,
+                           (float)tint[1] / 255.0f,
+                           (float)tint[2] / 255.0f,
+                           (float)tint[3] / 255.0f);
+    }
+    if (dev->mesh3d_u_tex >= 0) {
+        dev->gl_uniform_1i(dev->mesh3d_u_tex, 0);
+    }
+    if (dev->mesh3d_u_bone_tex >= 0) {
+        dev->gl_uniform_1i(dev->mesh3d_u_bone_tex, 1);
+    }
+    if (dev->mesh3d_u_norm_tex >= 0) {
+        dev->gl_uniform_1i(dev->mesh3d_u_norm_tex, 2);
+    }
+    if (dev->mesh3d_u_ink_tex >= 0) {
+        dev->gl_uniform_1i(dev->mesh3d_u_ink_tex, 3);
+    }
+    if (dev->mesh3d_u_detail_tex >= 0) {
+        dev->gl_uniform_1i(dev->mesh3d_u_detail_tex, 4);
+    }
+    if (dev->gl_uniform_3f) {
+        if (dev->mesh3d_u_cam_pos >= 0) {
+            dev->gl_uniform_3f(dev->mesh3d_u_cam_pos,
+                               dev->scene_env.cam_pos[0], dev->scene_env.cam_pos[1], dev->scene_env.cam_pos[2]);
+        }
+        if (dev->mesh3d_u_light_dir >= 0) {
+            dev->gl_uniform_3f(dev->mesh3d_u_light_dir,
+                               dev->scene_env.light_dir[0], dev->scene_env.light_dir[1], dev->scene_env.light_dir[2]);
+        }
+        if (dev->mesh3d_u_light_col >= 0) {
+            dev->gl_uniform_3f(dev->mesh3d_u_light_col,
+                               dev->scene_env.light_color[0], dev->scene_env.light_color[1], dev->scene_env.light_color[2]);
+        }
+        if (dev->mesh3d_u_amb_sky >= 0) {
+            dev->gl_uniform_3f(dev->mesh3d_u_amb_sky,
+                               dev->scene_env.ambient_sky[0], dev->scene_env.ambient_sky[1], dev->scene_env.ambient_sky[2]);
+        }
+        if (dev->mesh3d_u_amb_gnd >= 0) {
+            dev->gl_uniform_3f(dev->mesh3d_u_amb_gnd,
+                               dev->scene_env.ambient_ground[0], dev->scene_env.ambient_ground[1], dev->scene_env.ambient_ground[2]);
+        }
+        if (dev->mesh3d_u_fog_col >= 0) {
+            dev->gl_uniform_3f(dev->mesh3d_u_fog_col,
+                               dev->scene_env.fog_color[0], dev->scene_env.fog_color[1], dev->scene_env.fog_color[2]);
+        }
+    }
+    if (dev->gl_uniform_4f && dev->mesh3d_u_fog_params >= 0) {
+        dev->gl_uniform_4f(dev->mesh3d_u_fog_params,
+                           dev->scene_env.fog_start, dev->scene_env.fog_end,
+                           dev->scene_env.fog_density, dev->scene_env.fog_max_opacity);
+    }
+    if (dev->mesh3d_u_unlit >= 0) {
+        dev->gl_uniform_1f(dev->mesh3d_u_unlit, dev->scene_env.unlit ? 1.0f : 0.0f);
+    }
+
+    uint32_t use_bones = (skin_palette_row4x4_or_null && skin_bone_count > 0u) ? skin_bone_count : 0u;
+    if (use_bones > TWD_SKEL_MAX_BONES) use_bones = TWD_SKEL_MAX_BONES;
+    if (use_bones > 0u) {
+        for (uint32_t bi = 0u; bi < use_bones; ++bi) {
+            const float *m = skin_palette_row4x4_or_null + (size_t)bi * 16u;
+            float *dst = dev->mesh3d_bone_staging + (size_t)bi * 12u;
+            memcpy(dst + 0u, m + 0u, 4u * sizeof(float));
+            memcpy(dst + 4u, m + 4u, 4u * sizeof(float));
+            memcpy(dst + 8u, m + 8u, 4u * sizeof(float));
+        }
+        dev->gl_active_texture(0x84C1u); /* GL_TEXTURE1 */
+        dev->gl_bind_texture(0x0DE1u, dev->mesh3d_bone_gl_tex);
+        if (dev->gl_tex_sub_image_2d) {
+            dev->gl_tex_sub_image_2d(0x0DE1u, 0, 0, 0, 3, (int32_t)use_bones,
+                                     0x1908u, 0x1406u, dev->mesh3d_bone_staging);
+        } else {
+            dev->gl_tex_image_2d(0x0DE1u, 0, 0x8814, 3, (int32_t)TWD_SKEL_MAX_BONES, 0,
+                                 0x1908u, 0x1406u, dev->mesh3d_bone_staging);
+        }
+        dev->gl_active_texture(0x84C0u); /* GL_TEXTURE0 */
+    } else {
+        dev->gl_active_texture(0x84C1u);
+        dev->gl_bind_texture(0x0DE1u, dev->mesh3d_bone_gl_tex);
+        dev->gl_active_texture(0x84C0u);
+    }
+    dev->gl_uniform_1f(dev->mesh3d_u_use_skin, (use_bones > 0u) ? 1.0f : 0.0f);
+    if (dev->mesh3d_u_bone_count >= 0) {
+        dev->gl_uniform_1f(dev->mesh3d_u_bone_count, (float)use_bones);
+    }
+
+    if (dev->mesh3d_gl_vao && dev->gl_bind_vertex_array) {
+        dev->gl_bind_vertex_array(dev->mesh3d_gl_vao);
+    }
+    dev->gl_bind_buffer(0x8892u, gl_vb);
+    dev->gl_bind_buffer(0x8893u, gl_ib);
+
+    int32_t stride = (int32_t)sizeof(twd_gfx_vertex3d_t);
+    if (dev->mesh3d_a_pos >= 0) {
+        dev->gl_enable_vertex_attrib_array((uint32_t)dev->mesh3d_a_pos);
+        dev->gl_vertex_attrib_pointer(
+            (uint32_t)dev->mesh3d_a_pos, 3, 0x1406u, 0u, stride,
+            (const void *)(uintptr_t)offsetof(twd_gfx_vertex3d_t, pos));
+    }
+    if (dev->mesh3d_a_uv >= 0) {
+        dev->gl_enable_vertex_attrib_array((uint32_t)dev->mesh3d_a_uv);
+        dev->gl_vertex_attrib_pointer(
+            (uint32_t)dev->mesh3d_a_uv, 2, 0x1406u, 0u, stride,
+            (const void *)(uintptr_t)offsetof(twd_gfx_vertex3d_t, uv));
+    }
+    if (dev->mesh3d_a_nrm >= 0) {
+        dev->gl_enable_vertex_attrib_array((uint32_t)dev->mesh3d_a_nrm);
+        dev->gl_vertex_attrib_pointer(
+            (uint32_t)dev->mesh3d_a_nrm, 3, 0x1406u, 0u, stride,
+            (const void *)(uintptr_t)offsetof(twd_gfx_vertex3d_t, normal));
+    }
+    if (dev->mesh3d_a_tan >= 0) {
+        dev->gl_enable_vertex_attrib_array((uint32_t)dev->mesh3d_a_tan);
+        dev->gl_vertex_attrib_pointer(
+            (uint32_t)dev->mesh3d_a_tan, 4, 0x1406u, 0u, stride,
+            (const void *)(uintptr_t)offsetof(twd_gfx_vertex3d_t, tangent));
+    }
+    if (dev->mesh3d_a_bi >= 0) {
+        dev->gl_enable_vertex_attrib_array((uint32_t)dev->mesh3d_a_bi);
+        dev->gl_vertex_attrib_pointer(
+            (uint32_t)dev->mesh3d_a_bi, 4, 0x1401u, 0u, stride,
+            (const void *)(uintptr_t)offsetof(twd_gfx_vertex3d_t, bone_idx));
+    }
+    if (dev->mesh3d_a_bw >= 0) {
+        dev->gl_enable_vertex_attrib_array((uint32_t)dev->mesh3d_a_bw);
+        dev->gl_vertex_attrib_pointer(
+            (uint32_t)dev->mesh3d_a_bw, 4, 0x1406u, 0u, stride,
+            (const void *)(uintptr_t)offsetof(twd_gfx_vertex3d_t, bone_weight));
+    }
+
+    uint32_t gl_idx_type = (index_stride == 4u) ? 0x1405u : 0x1403u;
+    for (uint32_t bi = 0u; bi < batch_count; ++bi) {
+        const twd_gfx_mesh3d_batch_t *b = &batches[bi];
+        if (b->index_count == 0u) continue;
+        dev->gl_depth_mask(b->blend_mode == TWD_BLEND_TRANSLUCENT ? 0u : 1u);
+        if (dev->mesh3d_u_alpha_mode >= 0) {
+            dev->gl_uniform_1f(dev->mesh3d_u_alpha_mode, (float)b->blend_mode);
+        }
+
+        uint32_t gtex = 0u;
+        if (b->tex_or_null) {
+            twd_gfx_texture_t *mtex = (twd_gfx_texture_t *)(uintptr_t)b->tex_or_null;
+            gtex = ensure_tex_gl_handle(dev, mtex);
+        }
+        if (dev->gl_active_texture) dev->gl_active_texture(0x84C0u);
+        if (gtex != 0u) {
+            dev->gl_bind_texture(0x0DE1u, gtex);
+            if (dev->mesh3d_u_use_tex >= 0) dev->gl_uniform_1f(dev->mesh3d_u_use_tex, 1.0f);
+        } else {
+            dev->gl_bind_texture(0x0DE1u, dev->tri_gl_white_tex);
+            if (dev->mesh3d_u_use_tex >= 0) dev->gl_uniform_1f(dev->mesh3d_u_use_tex, 0.0f);
+        }
+
+        /* Aux textures on GL_TEXTURE2 (normal), GL_TEXTURE3 (ink), GL_TEXTURE4 (detail) */
+        const twd_gfx_texture_t *aux_tex[3];
+        int32_t aux_locs[3];
+        aux_tex[0] = b->normal_tex_or_null;
+        aux_tex[1] = b->ink_tex_or_null;
+        aux_tex[2] = b->detail_tex_or_null;
+        aux_locs[0] = dev->mesh3d_u_use_norm;
+        aux_locs[1] = dev->mesh3d_u_use_ink;
+        aux_locs[2] = dev->mesh3d_u_use_detail;
+        for (int ai = 0; ai < 3; ++ai) {
+            uint32_t gt = 0u;
+            if (aux_tex[ai] && aux_tex[ai]->width > 8u && aux_tex[ai]->height > 8u) {
+                twd_gfx_texture_t *mt = (twd_gfx_texture_t *)(uintptr_t)aux_tex[ai];
+                gt = ensure_tex_gl_handle(dev, mt);
+            }
+            if (dev->gl_active_texture) dev->gl_active_texture(0x84C2u + (uint32_t)ai);
+            dev->gl_bind_texture(0x0DE1u, (gt != 0u) ? gt : dev->tri_gl_white_tex);
+            if (aux_locs[ai] >= 0) dev->gl_uniform_1f(aux_locs[ai], (gt != 0u) ? 1.0f : 0.0f);
+        }
+        if (dev->gl_active_texture) dev->gl_active_texture(0x84C0u);
+
+        const void *idx_ptr = (const void *)((uintptr_t)b->start_index * (uintptr_t)index_stride);
+        dev->gl_draw_elements(0x0004u, (int32_t)b->index_count, gl_idx_type, idx_ptr);
+        dev->draw_calls++;
+        dev->hw_tri_verts_submitted += (uint64_t)b->index_count;
+    }
+    dev->gl_depth_mask(1u);
+
+    if (dev->gl_disable_vertex_attrib_array) {
+        if (dev->mesh3d_a_pos >= 0) dev->gl_disable_vertex_attrib_array((uint32_t)dev->mesh3d_a_pos);
+        if (dev->mesh3d_a_uv >= 0) dev->gl_disable_vertex_attrib_array((uint32_t)dev->mesh3d_a_uv);
+        if (dev->mesh3d_a_nrm >= 0) dev->gl_disable_vertex_attrib_array((uint32_t)dev->mesh3d_a_nrm);
+        if (dev->mesh3d_a_tan >= 0) dev->gl_disable_vertex_attrib_array((uint32_t)dev->mesh3d_a_tan);
+        if (dev->mesh3d_a_bi >= 0) dev->gl_disable_vertex_attrib_array((uint32_t)dev->mesh3d_a_bi);
+        if (dev->mesh3d_a_bw >= 0) dev->gl_disable_vertex_attrib_array((uint32_t)dev->mesh3d_a_bw);
+    }
+    dev->gl_bind_buffer(0x8892u, 0u);
+    dev->gl_bind_buffer(0x8893u, 0u);
+    if (dev->mesh3d_gl_vao && dev->gl_bind_vertex_array) {
+        dev->gl_bind_vertex_array(0u);
+    }
+    return 0;
 }
 
 static void gfx_fill_quad_verts(
@@ -2770,7 +3507,8 @@ int32_t twd_d3d11_create_device_shim(
     }
     twd_gfx_desc_t desc;
     memset(&desc, 0, sizeof(desc));
-    desc.native_window = window;
+    desc.native_window = twd_window_native_handle(window)
+        ? twd_window_native_handle(window) : (void *)window;
 #ifdef __ANDROID__
     if (twd_android_get_native_window() != NULL) {
         desc.native_window = twd_android_get_native_window();

@@ -90,15 +90,38 @@ typedef struct twd_rbtree_node {
 
 typedef struct twd_ref_obj {
     void (**vtable)(struct twd_ref_obj *self, int32_t flags);
-    volatile int32_t refcount;
+    int32_t refcount;
     int32_t _pad;
 } twd_ref_obj_t;
 
 typedef struct twd_ref50_obj {
     uint8_t opaque[0x50];
-    volatile int32_t refcount;
+    int32_t refcount;
     int32_t _pad;
 } twd_ref50_obj_t;
+
+typedef struct twd_engine_key3 {
+    int32_t key;
+    uint32_t _pad;
+    uint64_t lo;
+    uint64_t hi;
+} twd_engine_key3_t;
+
+typedef struct twd_engine_timer {
+    uint8_t _pad0[0x38];
+    float minimum;
+    uint8_t _pad1[0x10];
+    float current;
+    uint8_t _pad2[0x5];
+    uint8_t enabled;
+} twd_engine_timer_t;
+
+typedef struct twd_engine_sorted_array {
+    uint8_t _pad0[0x40];
+    int32_t count;
+    uint32_t _pad1;
+    uint64_t *items;
+} twd_engine_sorted_array_t;
 
 typedef struct twd_vtable_obj {
     void (**vtable)(void *self, int32_t flags);
@@ -153,6 +176,9 @@ typedef struct twd_boot_config {
     uint32_t height;
     uint32_t max_frames;
     int preferred_backend;
+    const char *initial_scene;
+    const char *dump_ppm_path;
+    int audit_skeletal;
 } twd_boot_config_t;
 
 typedef struct twd_boot_stats {
@@ -208,11 +234,33 @@ TWD_EXPORT void twd_engine_mat4_diagonal_scale(float mat[16], float sx, float sy
 TWD_EXPORT void twd_engine_mat4_from_translation(float mat[16], const float t[3]);
 TWD_EXPORT void twd_engine_mat4_from_scale_translation_vec(float mat[16], const float s[3],
                                                            const float t[3]);
+TWD_EXPORT uint64_t twd_engine_unsigned_diff_clamp(uint64_t value, uint64_t base, uint64_t limit);
+TWD_EXPORT int32_t twd_engine_enum_identity_default3(int32_t value);
+TWD_EXPORT int32_t twd_engine_hresult_from_win32(int32_t code);
+TWD_EXPORT uint32_t twd_engine_log2_bucket_u32(uint32_t value);
+TWD_EXPORT int32_t twd_engine_log2_bucket_expand_u32(int32_t code);
+TWD_EXPORT uint32_t twd_engine_range_select_8_2(uint32_t value);
+TWD_EXPORT int32_t twd_engine_flag_select_3_4(int32_t a, int32_t b);
+TWD_EXPORT bool twd_engine_flags_or_above_limit(uint32_t flags, uint32_t limit, uint32_t value);
+TWD_EXPORT int32_t twd_engine_enum_map_default1(int32_t value);
+TWD_EXPORT bool twd_engine_bitset_test(const uint32_t *bits, uint32_t index);
+TWD_EXPORT void twd_engine_object_set_state_byte(void *object, uint8_t value);
+TWD_EXPORT void twd_engine_object_update_flag_mask(void *object, uint32_t mask, bool set);
+TWD_EXPORT bool twd_engine_key_less_lex3(const twd_engine_key3_t *a,
+                                         const twd_engine_key3_t *b);
+TWD_EXPORT int32_t twd_engine_enum_remap_3_4_5(int32_t value);
+TWD_EXPORT bool twd_engine_selector_bit_test(const void *object, int32_t selector);
+TWD_EXPORT bool twd_engine_mode8_ready_flag(const void *object);
+TWD_EXPORT void twd_engine_timer_enable(twd_engine_timer_t *timer, bool enable);
+TWD_EXPORT bool twd_engine_sorted_array_contains(const twd_engine_sorted_array_t *array,
+                                                 uint64_t key);
 TWD_EXPORT void twd_engine_rbtree_rotate_right(twd_rbtree_node_t **head_ptr,
                                                twd_rbtree_node_t *where);
 TWD_EXPORT bool twd_engine_handle_equals(const twd_handle_obj_t *const *lhs,
                                          const twd_handle_obj_t *const *rhs);
 TWD_EXPORT bool twd_engine_dlist_remove(twd_dlist_t *list, twd_dlist_node_t *node);
+TWD_EXPORT uint32_t twd_engine_fnv1_hash3(const uint32_t *data, uint32_t count);
+TWD_EXPORT uint32_t *twd_engine_xorshift128_init(uint32_t state[4]);
 TWD_EXPORT uint32_t twd_engine_xorshift128_next(uint32_t state[4]);
 TWD_EXPORT void *twd_engine_lua_atpanic(twd_lua_state_t *L, void *panicf);
 TWD_EXPORT int32_t twd_engine_lua_absindex(const twd_lua_state_t *L, int32_t idx);

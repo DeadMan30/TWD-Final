@@ -27,20 +27,120 @@ if(NOT ANDROID)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
     add_executable(twd_boot game/twd_boot_main.c)
-    target_link_libraries(twd_boot PRIVATE twdgame twdrt)
+    target_link_libraries(twd_boot PRIVATE twdgame_static)
 
     add_executable(test_runtime test/test_runtime.c)
     target_link_libraries(test_runtime PRIVATE twdrt)
     add_test(NAME runtime_abi COMMAND test_runtime)
 
     add_executable(test_game_boot test/test_game_boot.c)
-    target_link_libraries(test_game_boot PRIVATE twdgame twdrt)
+    target_link_libraries(test_game_boot PRIVATE twdgame_static)
     add_test(NAME game_boot_smoke COMMAND test_game_boot)
+
+    add_executable(test_engine_xorshift128_init
+                   game/engine/tests/test_engine_xorshift128_init.c)
+    target_link_libraries(test_engine_xorshift128_init PRIVATE twdgame)
+    add_test(NAME engine_xorshift128_init COMMAND test_engine_xorshift128_init)
 
     add_executable(test_engine_xorshift128_next
                    game/engine/tests/test_engine_xorshift128_next.c)
     target_link_libraries(test_engine_xorshift128_next PRIVATE twdgame)
     add_test(NAME engine_xorshift128_next COMMAND test_engine_xorshift128_next)
+
+    add_executable(test_engine_fnv1_hash3
+                   game/engine/tests/test_engine_fnv1_hash3.c)
+    target_link_libraries(test_engine_fnv1_hash3 PRIVATE twdgame)
+    add_test(NAME engine_fnv1_hash3 COMMAND test_engine_fnv1_hash3)
+
+    add_executable(test_engine_unsigned_diff_clamp
+                   game/engine/tests/test_engine_unsigned_diff_clamp.c)
+    target_link_libraries(test_engine_unsigned_diff_clamp PRIVATE twdgame)
+    add_test(NAME engine_unsigned_diff_clamp COMMAND test_engine_unsigned_diff_clamp)
+
+    add_executable(test_engine_enum_identity_default3
+                   game/engine/tests/test_engine_enum_identity_default3.c)
+    target_link_libraries(test_engine_enum_identity_default3 PRIVATE twdgame)
+    add_test(NAME engine_enum_identity_default3 COMMAND test_engine_enum_identity_default3)
+
+    add_executable(test_engine_hresult_from_win32
+                   game/engine/tests/test_engine_hresult_from_win32.c)
+    target_link_libraries(test_engine_hresult_from_win32 PRIVATE twdgame)
+    add_test(NAME engine_hresult_from_win32 COMMAND test_engine_hresult_from_win32)
+
+    add_executable(test_engine_log2_bucket_u32
+                   game/engine/tests/test_engine_log2_bucket_u32.c)
+    target_link_libraries(test_engine_log2_bucket_u32 PRIVATE twdgame)
+    add_test(NAME engine_log2_bucket_u32 COMMAND test_engine_log2_bucket_u32)
+
+    add_executable(test_engine_log2_bucket_expand_u32
+                   game/engine/tests/test_engine_log2_bucket_expand_u32.c)
+    target_link_libraries(test_engine_log2_bucket_expand_u32 PRIVATE twdgame)
+    add_test(NAME engine_log2_bucket_expand_u32 COMMAND test_engine_log2_bucket_expand_u32)
+
+    add_executable(test_engine_range_select_8_2
+                   game/engine/tests/test_engine_range_select_8_2.c)
+    target_link_libraries(test_engine_range_select_8_2 PRIVATE twdgame)
+    add_test(NAME engine_range_select_8_2 COMMAND test_engine_range_select_8_2)
+
+    add_executable(test_engine_flag_select_3_4
+                   game/engine/tests/test_engine_flag_select_3_4.c)
+    target_link_libraries(test_engine_flag_select_3_4 PRIVATE twdgame)
+    add_test(NAME engine_flag_select_3_4 COMMAND test_engine_flag_select_3_4)
+
+    add_executable(test_engine_flags_or_above_limit
+                   game/engine/tests/test_engine_flags_or_above_limit.c)
+    target_link_libraries(test_engine_flags_or_above_limit PRIVATE twdgame)
+    add_test(NAME engine_flags_or_above_limit COMMAND test_engine_flags_or_above_limit)
+
+    add_executable(test_engine_enum_map_default1
+                   game/engine/tests/test_engine_enum_map_default1.c)
+    target_link_libraries(test_engine_enum_map_default1 PRIVATE twdgame)
+    add_test(NAME engine_enum_map_default1 COMMAND test_engine_enum_map_default1)
+
+    add_executable(test_engine_bitset_test
+                   game/engine/tests/test_engine_bitset_test.c)
+    target_link_libraries(test_engine_bitset_test PRIVATE twdgame)
+    add_test(NAME engine_bitset_test COMMAND test_engine_bitset_test)
+
+    add_executable(test_engine_object_set_state_byte
+                   game/engine/tests/test_engine_object_set_state_byte.c)
+    target_link_libraries(test_engine_object_set_state_byte PRIVATE twdgame)
+    add_test(NAME engine_object_set_state_byte COMMAND test_engine_object_set_state_byte)
+
+    add_executable(test_engine_object_update_flag_mask
+                   game/engine/tests/test_engine_object_update_flag_mask.c)
+    target_link_libraries(test_engine_object_update_flag_mask PRIVATE twdgame)
+    add_test(NAME engine_object_update_flag_mask COMMAND test_engine_object_update_flag_mask)
+
+    add_executable(test_engine_key_less_lex3
+                   game/engine/tests/test_engine_key_less_lex3.c)
+    target_link_libraries(test_engine_key_less_lex3 PRIVATE twdgame)
+    add_test(NAME engine_key_less_lex3 COMMAND test_engine_key_less_lex3)
+
+    add_executable(test_engine_enum_remap_3_4_5
+                   game/engine/tests/test_engine_enum_remap_3_4_5.c)
+    target_link_libraries(test_engine_enum_remap_3_4_5 PRIVATE twdgame)
+    add_test(NAME engine_enum_remap_3_4_5 COMMAND test_engine_enum_remap_3_4_5)
+
+    add_executable(test_engine_selector_bit_test
+                   game/engine/tests/test_engine_selector_bit_test.c)
+    target_link_libraries(test_engine_selector_bit_test PRIVATE twdgame)
+    add_test(NAME engine_selector_bit_test COMMAND test_engine_selector_bit_test)
+
+    add_executable(test_engine_mode8_ready_flag
+                   game/engine/tests/test_engine_mode8_ready_flag.c)
+    target_link_libraries(test_engine_mode8_ready_flag PRIVATE twdgame)
+    add_test(NAME engine_mode8_ready_flag COMMAND test_engine_mode8_ready_flag)
+
+    add_executable(test_engine_timer_enable
+                   game/engine/tests/test_engine_timer_enable.c)
+    target_link_libraries(test_engine_timer_enable PRIVATE twdgame)
+    add_test(NAME engine_timer_enable COMMAND test_engine_timer_enable)
+
+    add_executable(test_engine_sorted_array_contains
+                   game/engine/tests/test_engine_sorted_array_contains.c)
+    target_link_libraries(test_engine_sorted_array_contains PRIVATE twdgame)
+    add_test(NAME engine_sorted_array_contains COMMAND test_engine_sorted_array_contains)
 
     add_executable(test_engine_meta_op_register
                    game/engine/tests/test_engine_meta_op_register.c)
@@ -252,4 +352,6 @@ if(NOT ANDROID)
              COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/verify.py --self-test)
     add_test(NAME boot_harness
              COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/boot_harness.py --check)
+    add_test(NAME honest_check
+             COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/honest.py)
 endif()

@@ -9,13 +9,23 @@
 #include "twd_runtime.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define TWD_BOOT_MAX_SCENE_ITEMS 256u
-#define TWD_BOOT_MAX_TEX_CACHE   1024u
+#define TWD_BOOT_MAX_SCENE_ITEMS 384u
+#define TWD_BOOT_MAX_TEX_CACHE   4096u
 #define TWD_BOOT_MAX_MENU_BTNS   8u
 #define TWD_BOOT_MAX_HUD_BTNS    8u
+#define TWD_BOOT_MAX_RIGS        64u
+#define TWD_BOOT_MAX_ANM_CACHE   128u
+
+typedef struct boot_lua_ctx {
+    char required[256][64];
+    uint32_t required_count;
+    char loaded[256][64];
+    uint32_t loaded_count;
+} boot_lua_ctx_t;
 
 typedef struct twd_boot_tex_cache {
     uint64_t crc64;
@@ -31,17 +41,44 @@ typedef struct twd_boot_menu_btn {
     int32_t h;
 } twd_boot_menu_btn_t;
 
+typedef struct twd_boot_agent_rig {
+    char agent_name[64];
+    twd_skeleton_t skl;
+    int has_skl;
+    twd_pose_bone_t poses[TWD_SKEL_MAX_BONES];
+    float bone_world[TWD_SKEL_MAX_BONES * 16u];
+    int pose_valid;
+} twd_boot_agent_rig_t;
+
+typedef struct twd_boot_anm_cache {
+    uint64_t crc64;
+    twd_anm_t anm;
+    int valid;
+} twd_boot_anm_cache_t;
+
 typedef struct twd_boot_scene_item {
     twd_d3dmesh_t mesh;
     twd_d3dmesh_gpu_t gpu;
     twd_gfx_texture_t *batch_tex[TWD_D3DMESH_MAX_TEXTURES];
     uint32_t batch_tex_count;
+    twd_d3dmesh_mat_maps_t batch_mats[TWD_D3DMESH_MAX_TEXTURES];
+    uint32_t mat_map_count;
+    int has_opaque;
+    int has_translucent;
     char agent_name[64];
+    char parent_name[64];
+    uint64_t attach_bone_crc;
+    float local_pos[3];
+    float local_rot[4];
+    int has_local_rot;
     float world_pos[3];
     float world_rot[4];
     int has_rot;
     float scale[3];
+    int32_t rig_index;
     int is_bg;
+    int is_sky;
+    uint8_t tint_rgba[4];
     int active;
 } twd_boot_scene_item_t;
 
@@ -72,6 +109,22 @@ typedef struct twd_boot_loop_state {
     twd_chore_t scene_chore;
     int has_scene_chore;
     float chore_time_s;
+    twd_lua_vm_t *scene_lua;
+    boot_lua_ctx_t *scene_lua_ctx;
+    twd_lua_val_t logic_ready_cbs[8];
+    uint32_t logic_ready_cb_count;
+    char scene_base_name[96];
+    char chore_name[128];
+    char active_camera[64];
+    char cached_cam_name[64];
+    float cam_fov_deg;
+    float cam_near_clip;
+    float cam_far_clip;
+    char key_light_agent[64];
+    twd_gfx_scene_env_t scene_env;
+    float clear_rgba[4];
+    int env_valid;
+    int env_dirty;
     uint32_t dlg_cursor;
     uint32_t dlg_step;
     char dlg_speaker[64];
@@ -86,6 +139,11 @@ typedef struct twd_boot_loop_state {
     uint32_t scene_item_count;
     twd_boot_tex_cache_t *tex_cache;
     uint32_t tex_cache_count;
+    twd_boot_agent_rig_t *agent_rigs;
+    uint32_t agent_rig_count;
+    twd_boot_anm_cache_t *anm_cache;
+    uint32_t anm_cache_count;
+    float *skin_palette;
     uint32_t scene_load_cursor;
     int scene_loading_more;
     char scene_load_name[128];
@@ -418,13 +476,6 @@ static int lua_save_has_space(twd_lua_vm_t *vm, void *user, int argc, const twd_
     return 0;
 }
 
-typedef struct boot_lua_ctx {
-    char required[256][64];
-    uint32_t required_count;
-    char loaded[256][64];
-    uint32_t loaded_count;
-} boot_lua_ctx_t;
-
 static int lua_ret_const_bool(twd_lua_vm_t *vm, void *user, int argc, const twd_lua_val_t *argv, twd_lua_val_t *ret) {
     (void)vm; (void)argc; (void)argv;
     if (ret) {
@@ -437,6 +488,15 @@ static int lua_ret_const_bool(twd_lua_vm_t *vm, void *user, int argc, const twd_
 static int lua_ret_nil(twd_lua_vm_t *vm, void *user, int argc, const twd_lua_val_t *argv, twd_lua_val_t *ret) {
     (void)vm; (void)user; (void)argc; (void)argv;
     if (ret) ret->kind = TWD_LUA_T_NIL;
+    return 0;
+}
+
+static int lua_ret_const_num1(twd_lua_vm_t *vm, void *user, int argc, const twd_lua_val_t *argv, twd_lua_val_t *ret) {
+    (void)vm; (void)user; (void)argc; (void)argv;
+    if (ret) {
+        ret->kind = TWD_LUA_T_NUM;
+        ret->u.num = 1.0f;
+    }
     return 0;
 }
 
@@ -528,11 +588,77 @@ static int lua_require(twd_lua_vm_t *vm, void *user, int argc, const twd_lua_val
     return 0;
 }
 
+static void boot_update_agent_poses(twd_boot_loop_state_t *st, twd_scene_t *psc);
+
+static int boot_try_load_chore_name(twd_boot_loop_state_t *st, const char *ch_name) {
+    if (!st || !ch_name || ch_name[0] == '\0') return -1;
+    size_t csz = 0u;
+    void *cbuf = twd_asset_read_alloc(ch_name, &csz);
+    if (!cbuf || csz == 0u) {
+        if (cbuf) twd_asset_free(cbuf);
+        return -1;
+    }
+    twd_chore_t next_ch;
+    if (twd_chore_parse_memory(cbuf, csz, &next_ch) != 0) {
+        twd_asset_free(cbuf);
+        return -1;
+    }
+    twd_asset_free(cbuf);
+    if (st->has_scene_chore) {
+        twd_chore_free(&st->scene_chore);
+        st->has_scene_chore = 0;
+    }
+    st->scene_chore = next_ch;
+    st->has_scene_chore = 1;
+    st->chore_time_s = 0.0f;
+    {
+        size_t nl = strlen(ch_name);
+        if (nl >= sizeof(st->chore_name)) nl = sizeof(st->chore_name) - 1u;
+        memcpy(st->chore_name, ch_name, nl);
+        st->chore_name[nl] = '\0';
+    }
+    (void)twd_kv_set("scene", "chore", st->chore_name);
+    const char *pri = st->scenes ? twd_scene_mgr_primary_name(st->scenes) : NULL;
+    twd_scene_t *psc = pri ? twd_scene_mgr_find(st->scenes, pri) : NULL;
+    if (psc) twd_chore_apply_scene(&st->scene_chore, 0.0f, psc);
+    boot_update_agent_poses(st, psc);
+    return 0;
+}
+
+static int boot_play_scene_chore(twd_boot_loop_state_t *st, const char *name_or_node) {
+    if (!st || !name_or_node || name_or_node[0] == '\0') return -1;
+    if (boot_try_load_chore_name(st, name_or_node) == 0) return 0;
+
+    char cand[192];
+    size_t nl = strlen(name_or_node);
+    if (nl + 8u < sizeof(cand)) {
+        memcpy(cand, name_or_node, nl);
+        memcpy(cand + nl, ".chore", 7u);
+        if (boot_try_load_chore_name(st, cand) == 0) return 0;
+    }
+    if (st->scene_base_name[0] != '\0') {
+        size_t bl = strlen(st->scene_base_name);
+        if (4u + bl + nl + 16u < sizeof(cand)) {
+            int n1 = snprintf(cand, sizeof(cand), "env_%s_act1_%s_1.chore", st->scene_base_name, name_or_node);
+            if (n1 > 0 && (size_t)n1 < sizeof(cand) && boot_try_load_chore_name(st, cand) == 0) return 0;
+            int n2 = snprintf(cand, sizeof(cand), "env_%s_act1_%s.chore", st->scene_base_name, name_or_node);
+            if (n2 > 0 && (size_t)n2 < sizeof(cand) && boot_try_load_chore_name(st, cand) == 0) return 0;
+            int n3 = snprintf(cand, sizeof(cand), "env_%s_%s_1.chore", st->scene_base_name, name_or_node);
+            if (n3 > 0 && (size_t)n3 < sizeof(cand) && boot_try_load_chore_name(st, cand) == 0) return 0;
+            int n4 = snprintf(cand, sizeof(cand), "%s_%s.chore", st->scene_base_name, name_or_node);
+            if (n4 > 0 && (size_t)n4 < sizeof(cand) && boot_try_load_chore_name(st, cand) == 0) return 0;
+        }
+    }
+    return -1;
+}
+
 static int lua_chore_play(twd_lua_vm_t *vm, void *user, int argc, const twd_lua_val_t *argv, twd_lua_val_t *ret) {
-    (void)vm; (void)user;
+    (void)vm;
+    twd_boot_loop_state_t *st = (twd_boot_loop_state_t *)user;
     int ok = 0;
     if (argc >= 1 && argv[0].kind == TWD_LUA_T_STR && argv[0].u.str) {
         (void)twd_kv_set("scene", "last_chore", argv[0].u.str);
+        if (st) (void)boot_play_scene_chore(st, argv[0].u.str);
         ok = 1;
     }
     if (ret) { ret->kind = TWD_LUA_T_BOOL; ret->u.b = ok; }
@@ -711,53 +837,412 @@ static void boot_quat_rotate(const float q[4], const float v[3], float out[3]) {
     out[2] = v[2] + q[3] * tz + (q[0] * ty - q[1] * tx);
 }
 
-static void boot_get_scene_camera(const twd_boot_loop_state_t *st, float out_pos[3],
-                                  float *out_yaw, float *out_pitch) {
+static int boot_str_eq_nocase(const char *a, const char *b);
+static int boot_str_ci_contains(const char *hay, const char *needle);
+static void boot_agent_world_transform(const twd_boot_loop_state_t *st, twd_scene_t *sc,
+                                       const twd_scene_agent_t *ag,
+                                       int *out_visible, float out_pos[3],
+                                       float out_rot[4], int *out_has_rot);
+static int boot_lookup_prop_bool_recursive(const twd_scene_agent_t *ag,
+                                         const twd_propset_t *ps,
+                                         const char *key,
+                                         int depth,
+                                         int *out_val);
+static int boot_lookup_prop_f32_recursive(const twd_scene_agent_t *ag,
+                                        const twd_propset_t *ps,
+                                        const char *key,
+                                        float *out_val);
+static int boot_lookup_prop_vec4_recursive(const twd_scene_agent_t *ag,
+                                         const twd_propset_t *ps,
+                                         const char *key,
+                                         float out_rgba[4]);
+
+static const twd_scene_agent_t *boot_find_camera_agent(const twd_boot_loop_state_t *st,
+                                                       twd_scene_t *psc) {
+    if (!psc) return NULL;
+    for (int pass = 0; pass < 3; ++pass) {
+        if (pass == 0 && (!st || st->active_camera[0] == '\0')) continue;
+        for (uint32_t ai = 0u; ai < psc->agent_count; ++ai) {
+            const twd_scene_agent_t *ag = &psc->agents[ai];
+            const char *aname = ag->name;
+            if (pass == 0) {
+                if (!boot_str_eq_nocase(aname, st->active_camera)) continue;
+            } else {
+                int is_cam = (strncmp(aname, "cam_", 4u) == 0 || strncmp(aname, "Cam", 3u) == 0 ||
+                              strstr(aname, "Camera") != NULL);
+                if (!is_cam) continue;
+                if (pass == 1 && fabsf(ag->pos[0]) <= 1e-4f &&
+                    fabsf(ag->pos[1]) <= 1e-4f && fabsf(ag->pos[2]) <= 1e-4f &&
+                    ag->parent_name[0] == '\0') {
+                    continue;
+                }
+            }
+            return ag;
+        }
+    }
+    return NULL;
+}
+
+static float boot_tonemap_light_scale(float intensity) {
+    if (intensity <= 0.0f) return 0.0f;
+    return (intensity / (1.0f + 0.45f * intensity)) * 0.85f;
+}
+
+static void boot_extract_light_dir_from_agent(const twd_scene_agent_t *ag,
+                                              twd_scene_t *psc,
+                                              float out_dir[3]) {
+    int vis = 1, hrot = 0;
+    float wpos[3] = {0.0f, 0.0f, 0.0f};
+    float wrot[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    boot_agent_world_transform(NULL, psc, ag, &vis, wpos, wrot, &hrot);
+    if (hrot) {
+        static const float k_z[3] = {0.0f, 0.0f, 1.0f};
+        float fwd[3];
+        boot_quat_rotate(wrot, k_z, fwd);
+        /* Telltale key lights shine along local +Z, so light_dir toward sun is -fwd when elevated. */
+        float lx = -fwd[0], ly = -fwd[1], lz = -fwd[2];
+        if (ly < 0.05f && fwd[1] > 0.05f) {
+            lx = fwd[0]; ly = fwd[1]; lz = fwd[2];
+        }
+        float l2 = lx * lx + ly * ly + lz * lz;
+        if (l2 > 1e-6f) {
+            float inv = 1.0f / sqrtf(l2);
+            out_dir[0] = lx * inv;
+            out_dir[1] = ly * inv;
+            out_dir[2] = lz * inv;
+            return;
+        }
+    }
+    float p2 = wpos[0] * wpos[0] + wpos[1] * wpos[1] + wpos[2] * wpos[2];
+    if (p2 > 1e-4f && wpos[1] > 0.25f) {
+        float inv = 1.0f / sqrtf(p2);
+        out_dir[0] = wpos[0] * inv;
+        out_dir[1] = wpos[1] * inv;
+        out_dir[2] = wpos[2] * inv;
+        return;
+    }
+    out_dir[0] = 0.45017f;
+    out_dir[1] = 0.72028f;
+    out_dir[2] = 0.53020f;
+}
+
+static void boot_refresh_scene_atmosphere(twd_boot_loop_state_t *st) {
+    if (!st) return;
+    twd_gfx_set_scene_env(NULL, NULL);
+    twd_gfx_get_scene_env(NULL, &st->scene_env);
+    st->clear_rgba[0] = 0.06f;
+    st->clear_rgba[1] = 0.07f;
+    st->clear_rgba[2] = 0.09f;
+    st->clear_rgba[3] = 1.0f;
+    st->cam_fov_deg = 55.0f;
+    st->cam_near_clip = 0.08f;
+    st->cam_far_clip = 2000.0f;
+    st->cached_cam_name[0] = '\0';
+    st->key_light_agent[0] = '\0';
+    st->env_valid = 0;
+    st->env_dirty = 0;
+
+    if (!st->scenes) return;
+    const char *pri = twd_scene_mgr_primary_name(st->scenes);
+    twd_scene_t *psc = pri ? twd_scene_mgr_find(st->scenes, pri) : NULL;
+    if (!psc) return;
+
+    const twd_scene_agent_t *cam_ag = boot_find_camera_agent(st, psc);
+    if (cam_ag) {
+        boot_copy_trunc(st->cached_cam_name, sizeof(st->cached_cam_name), cam_ag->name);
+        float fov = 55.0f, fscale = 1.0f, cnear = 0.08f, cfar = 2000.0f;
+        if (boot_lookup_prop_f32_recursive(cam_ag, NULL, "Field of View", &fov) &&
+            fov >= 10.0f && fov <= 150.0f) {
+            if (boot_lookup_prop_f32_recursive(cam_ag, NULL, "Field of View Scale", &fscale) &&
+                fscale > 0.1f && fscale < 5.0f) {
+                fov *= fscale;
+            }
+            if (fov < 10.0f) fov = 10.0f;
+            if (fov > 150.0f) fov = 150.0f;
+            st->cam_fov_deg = fov;
+        }
+        if (boot_lookup_prop_f32_recursive(cam_ag, NULL, "Clip Plane - Near", &cnear) &&
+            cnear >= 0.01f && cnear < 50.0f) {
+            st->cam_near_clip = cnear;
+        }
+        if (boot_lookup_prop_f32_recursive(cam_ag, NULL, "Clip Plane - Far", &cfar) &&
+            cfar > st->cam_near_clip + 1.0f) {
+            st->cam_far_clip = cfar;
+        }
+    }
+    st->scene_env.near_clip = st->cam_near_clip;
+    st->scene_env.far_clip = st->cam_far_clip;
+
+    int is_3d = boot_is_gameplay_3d(st, pri);
+    if (!is_3d) return;
+
+    float best_key_score = -1.0f;
+    const twd_scene_agent_t *best_key_ag = NULL;
+    float best_key_col[3] = {0.58f, 0.58f, 0.58f};
+
+    float amb_sky_acc[3] = {0.0f, 0.0f, 0.0f};
+    float amb_sky_w = 0.0f;
+    float amb_gnd_acc[3] = {0.0f, 0.0f, 0.0f};
+    float amb_gnd_w = 0.0f;
+
+    int has_clear = 0;
+    float explicit_clear[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    int has_env_fog = 0;
+    float env_fog_col[3] = {0.0f, 0.0f, 0.0f};
+    float env_fog_start = 10.0f, env_fog_end = 100.0f, env_fog_dens = 0.0f, env_fog_max = 0.0f;
+    int has_scene_fog = 0;
+    float sc_fog_col[3] = {0.0f, 0.0f, 0.0f};
+    float sc_fog_near = 10.0f, sc_fog_far = 100.0f, sc_fog_alpha = 0.0f;
+    int has_skydome = 0;
+    float sky_tint[3] = {0.82f, 0.78f, 0.72f};
+
+    for (uint32_t ai = 0u; ai < psc->agent_count; ++ai) {
+        const twd_scene_agent_t *ag = &psc->agents[ai];
+        if (boot_str_eq_nocase(ag->name, pri) || strstr(ag->name, ".scene") != NULL) {
+            float cc[4];
+            if (boot_lookup_prop_vec4_recursive(ag, NULL, "Render Clear Color", cc) ||
+                boot_lookup_prop_vec4_recursive(ag, NULL, "LightEnv Background Color", cc)) {
+                explicit_clear[0] = cc[0]; explicit_clear[1] = cc[1]; explicit_clear[2] = cc[2];
+                has_clear = 1;
+            }
+            float fc[4];
+            if (boot_lookup_prop_vec4_recursive(ag, NULL, "Fog Color", fc)) {
+                float fn = 10.0f, ff = 100.0f, fa = 0.0f;
+                int fen = 1;
+                (void)boot_lookup_prop_bool_recursive(ag, NULL, "Fog Enabled", 0, &fen);
+                (void)boot_lookup_prop_f32_recursive(ag, NULL, "Fog Near Plane", &fn);
+                (void)boot_lookup_prop_f32_recursive(ag, NULL, "Fog Far Plane", &ff);
+                (void)boot_lookup_prop_f32_recursive(ag, NULL, "Fog Alpha", &fa);
+                if (fen && fa > 0.001f && ff > fn) {
+                    sc_fog_col[0] = fc[0]; sc_fog_col[1] = fc[1]; sc_fog_col[2] = fc[2];
+                    sc_fog_near = fn;
+                    sc_fog_far = ff;
+                    sc_fog_alpha = fa;
+                    has_scene_fog = 1;
+                }
+            }
+            float ac[4];
+            if (boot_lookup_prop_vec4_recursive(ag, NULL, "Ambient Color", ac)) {
+                amb_sky_acc[0] += ac[0]; amb_sky_acc[1] += ac[1]; amb_sky_acc[2] += ac[2];
+                amb_sky_w += 1.0f;
+            }
+        }
+
+        if (!ag->visible) continue;
+
+        if (boot_str_ci_contains(ag->name, "skydome") || boot_str_ci_contains(ag->name, "skybox")) {
+            has_skydome = 1;
+            float sc[4];
+            const twd_prop_entry_t *e_warm = twd_propset_find_crc(&ag->props, 0xd3ad2aae7f64b44dULL);
+            if (e_warm && e_warm->kind == TWD_PROP_VEC4) {
+                sky_tint[0] = e_warm->val.vec[0];
+                sky_tint[1] = e_warm->val.vec[1];
+                sky_tint[2] = e_warm->val.vec[2];
+            } else if (boot_lookup_prop_vec4_recursive(ag, NULL, "Env - Fog Color", sc)) {
+                sky_tint[0] = sc[0]; sky_tint[1] = sc[1]; sky_tint[2] = sc[2];
+            }
+        }
+
+        float efc[4];
+        if (boot_lookup_prop_vec4_recursive(ag, NULL, "Env - Fog Color", efc)) {
+            int env_en = 1, fog_en = 0;
+            (void)boot_lookup_prop_bool_recursive(ag, NULL, "Env - Enabled", 0, &env_en);
+            (void)boot_lookup_prop_bool_recursive(ag, NULL, "Env - Fog Enabled", 0, &fog_en);
+            if (env_en && fog_en) {
+                float fstart = 10.0f, fdens = 0.05f, fmax = 0.25f;
+                (void)boot_lookup_prop_f32_recursive(ag, NULL, "Env - Fog Start Distance", &fstart);
+                (void)boot_lookup_prop_f32_recursive(ag, NULL, "Env - Fog Density", &fdens);
+                (void)boot_lookup_prop_f32_recursive(ag, NULL, "Env - Fog Max Opacity", &fmax);
+                if (fmax > 0.001f) {
+                    env_fog_col[0] = efc[0]; env_fog_col[1] = efc[1]; env_fog_col[2] = efc[2];
+                    env_fog_start = (fstart >= 0.0f) ? fstart : 0.0f;
+                    env_fog_dens = (fdens > 0.0f) ? fdens : 0.0f;
+                    env_fog_end = env_fog_start + ((env_fog_dens > 0.001f) ? (3.0f / env_fog_dens) : 120.0f);
+                    env_fog_max = (fmax < 1.0f) ? fmax : 1.0f;
+                    has_env_fog = 1;
+                }
+            }
+        }
+
+        if (strncmp(ag->name, "lightrig_", 9u) == 0 ||
+            boot_str_ci_contains(ag->name, "light_CHAR_")) {
+            continue;
+        }
+        float lcol[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        int has_lcol = boot_lookup_prop_vec4_recursive(ag, NULL, "EnvLight - Color", lcol) ||
+                       boot_lookup_prop_vec4_recursive(ag, NULL, "Light Color", lcol);
+        if (!has_lcol) continue;
+        int len = 1;
+        if (!boot_lookup_prop_bool_recursive(ag, NULL, "EnvLight - Enabled", 0, &len)) {
+            (void)boot_lookup_prop_bool_recursive(ag, NULL, "Light Turned On", 0, &len);
+        }
+        if (!len) continue;
+        float lint = 1.0f, ldiff = 1.0f, ldim = 1.0f;
+        if (!boot_lookup_prop_f32_recursive(ag, NULL, "EnvLight - Intensity", &lint)) {
+            (void)boot_lookup_prop_f32_recursive(ag, NULL, "Light Intensity", &lint);
+        }
+        (void)boot_lookup_prop_f32_recursive(ag, NULL, "EnvLight - Intensity Diffuse", &ldiff);
+        (void)boot_lookup_prop_f32_recursive(ag, NULL, "EnvLight - Intensity Dimmer", &ldim);
+        float eff_int = lint * ldiff * ldim;
+        if (eff_int <= 0.0001f) continue;
+
+        int is_amb = boot_str_ci_contains(ag->name, "amb");
+        int is_fill = boot_str_ci_contains(ag->name, "fill");
+        int is_sky_light = boot_str_ci_contains(ag->name, "light_SKY_");
+        if (is_amb || is_fill) {
+            float w = boot_tonemap_light_scale(eff_int);
+            if (boot_str_ci_contains(ag->name, "groundFill")) {
+                amb_gnd_acc[0] += lcol[0] * w;
+                amb_gnd_acc[1] += lcol[1] * w;
+                amb_gnd_acc[2] += lcol[2] * w;
+                amb_gnd_w += w;
+            } else {
+                float bw = boot_str_ci_contains(ag->name, "ambFill") ? (w * 1.5f + 0.25f) : (w * 0.55f);
+                amb_sky_acc[0] += lcol[0] * bw;
+                amb_sky_acc[1] += lcol[1] * bw;
+                amb_sky_acc[2] += lcol[2] * bw;
+                amb_sky_w += bw;
+            }
+            continue;
+        }
+
+        float score = eff_int;
+        if (boot_str_ci_contains(ag->name, "sunKey") || boot_str_ci_contains(ag->name, "_key")) {
+            score += 1000.0f;
+        } else if (boot_str_ci_contains(ag->name, "sun")) {
+            score += 500.0f;
+        }
+        if (!is_sky_light) score += 200.0f;
+        if (ag->has_rot) score += 100.0f;
+
+        if (score > best_key_score) {
+            best_key_score = score;
+            best_key_ag = ag;
+            float ks = boot_tonemap_light_scale(eff_int);
+            best_key_col[0] = lcol[0] * ks;
+            best_key_col[1] = lcol[1] * ks;
+            best_key_col[2] = lcol[2] * ks;
+        }
+    }
+
+    if (best_key_ag) {
+        boot_copy_trunc(st->key_light_agent, sizeof(st->key_light_agent), best_key_ag->name);
+        boot_extract_light_dir_from_agent(best_key_ag, psc, st->scene_env.light_dir);
+        st->scene_env.light_color[0] = best_key_col[0];
+        st->scene_env.light_color[1] = best_key_col[1];
+        st->scene_env.light_color[2] = best_key_col[2];
+        st->env_valid = 1;
+    }
+
+    if (amb_sky_w > 0.001f) {
+        float sr = amb_sky_acc[0] / amb_sky_w;
+        float sg = amb_sky_acc[1] / amb_sky_w;
+        float sb = amb_sky_acc[2] / amb_sky_w;
+        st->scene_env.ambient_sky[0] = 0.25f + sr * 0.35f;
+        st->scene_env.ambient_sky[1] = 0.25f + sg * 0.35f;
+        st->scene_env.ambient_sky[2] = 0.25f + sb * 0.35f;
+        st->env_valid = 1;
+    } else if (best_key_ag) {
+        st->scene_env.ambient_sky[0] = 0.30f + best_key_col[0] * 0.18f;
+        st->scene_env.ambient_sky[1] = 0.32f + best_key_col[1] * 0.18f;
+        st->scene_env.ambient_sky[2] = 0.36f + best_key_col[2] * 0.18f;
+    }
+
+    if (amb_gnd_w > 0.001f) {
+        float gr = amb_gnd_acc[0] / amb_gnd_w;
+        float gg = amb_gnd_acc[1] / amb_gnd_w;
+        float gb = amb_gnd_acc[2] / amb_gnd_w;
+        st->scene_env.ambient_ground[0] = 0.18f + gr * 0.24f;
+        st->scene_env.ambient_ground[1] = 0.17f + gg * 0.24f;
+        st->scene_env.ambient_ground[2] = 0.16f + gb * 0.24f;
+    } else {
+        st->scene_env.ambient_ground[0] = st->scene_env.ambient_sky[0] * 0.65f + st->scene_env.light_color[0] * 0.08f;
+        st->scene_env.ambient_ground[1] = st->scene_env.ambient_sky[1] * 0.65f + st->scene_env.light_color[1] * 0.08f;
+        st->scene_env.ambient_ground[2] = st->scene_env.ambient_sky[2] * 0.65f + st->scene_env.light_color[2] * 0.08f;
+    }
+
+    if (has_env_fog) {
+        st->scene_env.fog_color[0] = env_fog_col[0];
+        st->scene_env.fog_color[1] = env_fog_col[1];
+        st->scene_env.fog_color[2] = env_fog_col[2];
+        st->scene_env.fog_start = env_fog_start;
+        st->scene_env.fog_end = env_fog_end;
+        st->scene_env.fog_density = env_fog_dens;
+        st->scene_env.fog_max_opacity = env_fog_max;
+        st->env_valid = 1;
+    } else if (has_scene_fog) {
+        st->scene_env.fog_color[0] = sc_fog_col[0];
+        st->scene_env.fog_color[1] = sc_fog_col[1];
+        st->scene_env.fog_color[2] = sc_fog_col[2];
+        st->scene_env.fog_start = sc_fog_near;
+        st->scene_env.fog_end = sc_fog_far;
+        st->scene_env.fog_density = 0.0f;
+        st->scene_env.fog_max_opacity = sc_fog_alpha;
+        st->env_valid = 1;
+    }
+
+    if (has_clear) {
+        st->clear_rgba[0] = explicit_clear[0];
+        st->clear_rgba[1] = explicit_clear[1];
+        st->clear_rgba[2] = explicit_clear[2];
+        st->clear_rgba[3] = 1.0f;
+        st->env_valid = 1;
+    } else if (has_env_fog || has_scene_fog) {
+        const float *fc = st->scene_env.fog_color;
+        st->clear_rgba[0] = fc[0] * 0.65f + st->scene_env.ambient_sky[0] * 0.35f;
+        st->clear_rgba[1] = fc[1] * 0.65f + st->scene_env.ambient_sky[1] * 0.35f;
+        st->clear_rgba[2] = fc[2] * 0.65f + st->scene_env.ambient_sky[2] * 0.35f;
+        st->clear_rgba[3] = 1.0f;
+    } else if (has_skydome || best_key_ag) {
+        st->clear_rgba[0] = sky_tint[0] * 0.55f + st->scene_env.ambient_sky[0] * 0.45f;
+        st->clear_rgba[1] = sky_tint[1] * 0.55f + st->scene_env.ambient_sky[1] * 0.45f;
+        st->clear_rgba[2] = sky_tint[2] * 0.55f + st->scene_env.ambient_sky[2] * 0.45f;
+        st->clear_rgba[3] = 1.0f;
+        st->env_valid = 1;
+    }
+}
+
+static void boot_get_scene_camera(twd_boot_loop_state_t *st, float out_pos[3],
+                                  float *out_yaw, float *out_pitch,
+                                  float *out_fov, float *out_near, float *out_far) {
     float cx = 0.0f, cy = 1.5f, cz = 6.0f;
     float base_yaw = 0.0f, base_pitch = 0.0f;
     int found = 0;
+    if (st && st->env_dirty) {
+        boot_refresh_scene_atmosphere(st);
+    }
     if (st && st->scenes) {
         const char *pri = twd_scene_mgr_primary_name(st->scenes);
         twd_scene_t *psc = pri ? twd_scene_mgr_find(st->scenes, pri) : NULL;
-        if (psc) {
-            for (int pass = 0; pass < 2 && !found; ++pass) {
-                for (uint32_t ai = 0u; ai < psc->agent_count; ++ai) {
-                    const twd_scene_agent_t *ag = &psc->agents[ai];
-                    const char *aname = ag->name;
-                    int is_cam = (strncmp(aname, "cam_", 4u) == 0 || strncmp(aname, "Cam", 3u) == 0 ||
-                                  strstr(aname, "Camera") != NULL);
-                    if (!is_cam) continue;
-                    if (pass == 0 && fabsf(ag->pos[0]) <= 1e-4f &&
-                        fabsf(ag->pos[1]) <= 1e-4f && fabsf(ag->pos[2]) <= 1e-4f) {
-                        continue;
-                    }
-                    cx = ag->pos[0];
-                    cy = ag->pos[1];
-                    cz = ag->pos[2];
-                    if (ag->has_rot) {
-                        float q[4];
-                        memcpy(q, ag->rot, sizeof(q));
-                        boot_quat_norm(q);
-                        static const float k_fwd[3] = {0.0f, 0.0f, 1.0f};
-                        float dir[3];
-                        boot_quat_rotate(q, k_fwd, dir);
-                        float dy = dir[1];
-                        if (dy > 0.98f) dy = 0.98f;
-                        if (dy < -0.98f) dy = -0.98f;
-                        base_pitch = asinf(dy);
-                        base_yaw = atan2f(dir[0], -dir[2]);
-                    }
-                    found = 1;
-                    break;
-                }
+        const twd_scene_agent_t *ag = boot_find_camera_agent(st, psc);
+        if (ag) {
+            if (st->cached_cam_name[0] == '\0' || !boot_str_eq_nocase(st->cached_cam_name, ag->name)) {
+                boot_refresh_scene_atmosphere(st);
             }
+            int cvis = 1, hrot = 0;
+            float wpos[3], wrot[4];
+            boot_agent_world_transform(st, psc, ag, &cvis, wpos, wrot, &hrot);
+            cx = wpos[0];
+            cy = wpos[1];
+            cz = wpos[2];
+            if (hrot) {
+                static const float k_fwd[3] = {0.0f, 0.0f, 1.0f};
+                float dir[3];
+                boot_quat_rotate(wrot, k_fwd, dir);
+                float dy = dir[1];
+                if (dy > 0.98f) dy = 0.98f;
+                if (dy < -0.98f) dy = -0.98f;
+                base_pitch = asinf(dy);
+                base_yaw = atan2f(dir[0], -dir[2]);
+            }
+            found = 1;
         }
     }
     if (!found && st && st->scene_item_count > 0u) {
         double sx = 0.0, sy = 0.0, sz = 0.0;
         uint32_t cnt = 0u;
         for (uint32_t ii = 0u; ii < st->scene_item_count; ++ii) {
-            if (!st->scene_items[ii].active || st->scene_items[ii].is_bg) continue;
+            if (!st->scene_items[ii].active || st->scene_items[ii].is_bg || st->scene_items[ii].is_sky) continue;
             sx += st->scene_items[ii].world_pos[0];
             sy += st->scene_items[ii].world_pos[1];
             sz += st->scene_items[ii].world_pos[2];
@@ -777,6 +1262,9 @@ static void boot_get_scene_camera(const twd_boot_loop_state_t *st, float out_pos
     if (py < -1.35f) py = -1.35f;
     if (out_yaw) *out_yaw = base_yaw + (st ? st->cam_yaw : 0.0f);
     if (out_pitch) *out_pitch = py;
+    if (out_fov) *out_fov = (st && st->cam_fov_deg >= 10.0f && st->cam_fov_deg <= 150.0f) ? st->cam_fov_deg : 55.0f;
+    if (out_near) *out_near = (st && st->cam_near_clip > 0.005f) ? st->cam_near_clip : 0.08f;
+    if (out_far) *out_far = (st && st->cam_far_clip > 1.0f) ? st->cam_far_clip : 2000.0f;
 }
 
 static void boot_launch_episode(twd_boot_loop_state_t *st, int ep_idx) {
@@ -955,7 +1443,7 @@ static uint32_t boot_get_hud_buttons(const twd_boot_loop_state_t *st,
 static void boot_apply_move_step(twd_boot_loop_state_t *st, int dir, float step) {
     if (!st || dir <= 0) return;
     float dummy[3], yaw = 0.0f, pitch = 0.0f;
-    boot_get_scene_camera(st, dummy, &yaw, &pitch);
+    boot_get_scene_camera(st, dummy, &yaw, &pitch, NULL, NULL, NULL);
     float sy = sinf(yaw);
     float cy = cosf(yaw);
     if (dir == 1) {
@@ -1251,19 +1739,19 @@ static void boot_handle_event(twd_boot_loop_state_t *st, const twd_win_event_t *
                 int was_tap = !st->touch_moved_far;
                 st->touch_active = 0;
                 if (was_tap && st->scene_item_count > 0u) {
-                    float cp[3], cyaw = 0.0f, cpitch = 0.0f;
-                    boot_get_scene_camera(st, cp, &cyaw, &cpitch);
+                    float cp[3], cyaw = 0.0f, cpitch = 0.0f, cfov = 55.0f;
+                    boot_get_scene_camera(st, cp, &cyaw, &cpitch, &cfov, NULL, NULL);
                     float cy = cosf(cyaw), sy = sinf(cyaw);
                     float cpi = cosf(cpitch), spi = sinf(cpitch);
                     float rx = cy, rz = sy;
                     float fx = sy * cpi, fy = spi, fz = -cy * cpi;
                     float ux = -sy * spi, uy = cpi, uz = cy * spi;
-                    float focal = ((float)dh * 0.5f) / tanf(55.0f * 0.5f * (3.14159265f / 180.0f));
+                    float focal = ((float)dh * 0.5f) / tanf(cfov * 0.5f * (3.14159265f / 180.0f));
                     float best_d2 = 1e30f;
                     int best_idx = -1;
                     for (uint32_t ii = 0u; ii < st->scene_item_count; ++ii) {
                         const twd_boot_scene_item_t *it = &st->scene_items[ii];
-                        if (!it->active || it->is_bg || it->agent_name[0] == '\0') continue;
+                        if (!it->active || it->is_bg || it->is_sky || it->agent_name[0] == '\0') continue;
                         float dx = it->world_pos[0] - cp[0];
                         float dy = it->world_pos[1] - cp[1];
                         float dz = it->world_pos[2] - cp[2];
@@ -1283,6 +1771,16 @@ static void boot_handle_event(twd_boot_loop_state_t *st, const twd_win_event_t *
                         boot_copy_trunc(st->selected_agent, sizeof(st->selected_agent),
                                         st->scene_items[best_idx].agent_name);
                         (void)twd_kv_set("ui", "last_hit", st->selected_agent);
+                        /* Trigger hotspot interaction choreography if available */
+                        const char *aname = st->selected_agent;
+                        const char *short_nm = (strncmp(aname, "obj_", 4u) == 0) ? (aname + 4u) : aname;
+                        char use_node[96];
+                        if (snprintf(use_node, sizeof(use_node), "use_%s", short_nm) > 0) {
+                            if (boot_play_scene_chore(st, use_node) != 0 &&
+                                boot_str_eq_nocase(aname, "obj_doorBackTrainStation")) {
+                                (void)boot_play_scene_chore(st, "cs_zombieTime");
+                            }
+                        }
                         if (st->has_scene_landb) {
                             boot_advance_dialogue(st, 1);
                         }
@@ -1311,6 +1809,7 @@ static void boot_handle_event(twd_boot_loop_state_t *st, const twd_win_event_t *
 }
 
 static void boot_populate_scene_step(twd_boot_loop_state_t *st, uint64_t budget_ns);
+static void boot_update_agent_poses(twd_boot_loop_state_t *st, twd_scene_t *psc);
 
 static void boot_on_event(void *user, const twd_win_event_t *ev) {
     boot_handle_event((twd_boot_loop_state_t *)user, ev);
@@ -1347,7 +1846,22 @@ static void boot_on_tick(void *user, uint64_t dt_ns) {
         if (dt_s > 0.1f) dt_s = 0.1f;
         st->chore_time_s += dt_s;
         if (st->scene_chore.length_sec > 0.05f && st->chore_time_s > st->scene_chore.length_sec) {
-            st->chore_time_s = 0.0f;
+            if (strstr(st->chore_name, "_cs_enterStation_") != NULL &&
+                boot_play_scene_chore(st, "cs_zombieTime") == 0) {
+                /* Advanced cs_enterStation -> cs_zombieTime */
+            } else if (strstr(st->chore_name, "_cs_zombieTime_") != NULL &&
+                       boot_play_scene_chore(st, "cs_holyShit") == 0) {
+                /* Advanced cs_zombieTime -> cs_holyShit */
+            } else {
+                st->chore_time_s = 0.0f;
+            }
+        }
+    }
+    if (st->agent_rig_count > 0u && st->scenes) {
+        const char *pri = twd_scene_mgr_primary_name(st->scenes);
+        twd_scene_t *psc = pri ? twd_scene_mgr_find(st->scenes, pri) : NULL;
+        if (psc && boot_is_gameplay_3d(st, pri)) {
+            boot_update_agent_poses(st, psc);
         }
     }
 
@@ -1369,7 +1883,264 @@ static void boot_on_tick(void *user, uint64_t dt_ns) {
     }
 }
 
-static void boot_agent_world_transform(twd_scene_t *sc, const twd_scene_agent_t *ag,
+static int boot_str_eq_nocase(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a + ('a' - 'A')) : *a;
+        char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b + ('a' - 'A')) : *b;
+        if (ca != cb) return 0;
+        a++;
+        b++;
+    }
+    return (*a == '\0' && *b == '\0') ? 1 : 0;
+}
+
+static int boot_str_ci_contains(const char *hay, const char *needle) {
+    if (!hay || !needle || needle[0] == '\0') return 0;
+    size_t nl = strlen(needle);
+    for (; *hay; ++hay) {
+        size_t i = 0u;
+        while (i < nl && hay[i] != '\0') {
+            char a = (hay[i] >= 'A' && hay[i] <= 'Z') ? (char)(hay[i] + ('a' - 'A')) : hay[i];
+            char b = (needle[i] >= 'A' && needle[i] <= 'Z') ? (char)(needle[i] + ('a' - 'A')) : needle[i];
+            if (a != b) break;
+            i++;
+        }
+        if (i == nl) return 1;
+    }
+    return 0;
+}
+
+static void boot_mat3_to_quat(const float m[16], float q[4]) {
+    float tr = m[0] + m[5] + m[10];
+    if (tr > 0.0f) {
+        float s = sqrtf(tr + 1.0f) * 2.0f;
+        q[3] = 0.25f * s;
+        q[0] = (m[9] - m[6]) / s;
+        q[1] = (m[2] - m[8]) / s;
+        q[2] = (m[4] - m[1]) / s;
+    } else if (m[0] > m[5] && m[0] > m[10]) {
+        float s = sqrtf(1.0f + m[0] - m[5] - m[10]) * 2.0f;
+        q[3] = (m[9] - m[6]) / s;
+        q[0] = 0.25f * s;
+        q[1] = (m[1] + m[4]) / s;
+        q[2] = (m[2] + m[8]) / s;
+    } else if (m[5] > m[10]) {
+        float s = sqrtf(1.0f + m[5] - m[0] - m[10]) * 2.0f;
+        q[3] = (m[2] - m[8]) / s;
+        q[0] = (m[1] + m[4]) / s;
+        q[1] = 0.25f * s;
+        q[2] = (m[6] + m[9]) / s;
+    } else {
+        float s = sqrtf(1.0f + m[10] - m[0] - m[5]) * 2.0f;
+        q[3] = (m[4] - m[1]) / s;
+        q[0] = (m[2] + m[8]) / s;
+        q[1] = (m[6] + m[9]) / s;
+        q[2] = 0.25f * s;
+    }
+    boot_quat_norm(q);
+}
+
+static int32_t boot_find_rig_index(const twd_boot_loop_state_t *st, const char *agent_name) {
+    if (!st || !st->agent_rigs || !agent_name || agent_name[0] == '\0') return -1;
+    for (uint32_t i = 0u; i < st->agent_rig_count; ++i) {
+        if (boot_str_eq_nocase(st->agent_rigs[i].agent_name, agent_name)) {
+            return (int32_t)i;
+        }
+    }
+    return -1;
+}
+
+static int boot_try_parse_skl_name(const char *skl_name, twd_skeleton_t *out_skl) {
+    if (!skl_name || skl_name[0] == '\0' || !out_skl) return 0;
+    size_t ssz = 0u;
+    void *sbuf = twd_asset_read_alloc(skl_name, &ssz);
+    if (!sbuf || ssz == 0u) {
+        if (sbuf) twd_asset_free(sbuf);
+        return 0;
+    }
+    int ok = (twd_skeleton_parse_memory(sbuf, ssz, out_skl) == 0);
+    twd_asset_free(sbuf);
+    return ok ? 1 : 0;
+}
+
+static int boot_try_parse_skl_props(const twd_propset_t *ps, int depth, twd_skeleton_t *out_skl) {
+    if (!ps || depth > 4 || !out_skl) return 0;
+    static const char *const k_skl_keys[2] = {"Skeleton File", "Skeleton"};
+    for (int ki = 0; ki < 2; ++ki) {
+        const twd_prop_entry_t *pe = twd_propset_find(ps, k_skl_keys[ki]);
+        if (!pe) continue;
+        if (pe->kind == TWD_PROP_STR && pe->val.str && pe->val.str[0] != '\0') {
+            if (boot_try_parse_skl_name(pe->val.str, out_skl)) return 1;
+        } else if ((pe->kind == TWD_PROP_SYMBOL || pe->kind == TWD_PROP_U64) && pe->val.sym != 0ULL) {
+            size_t ssz = 0u;
+            void *sbuf = twd_ttarch2_lookup_mounted_crc64_alloc(pe->val.sym, &ssz);
+            if (sbuf && ssz > 0u && twd_skeleton_parse_memory(sbuf, ssz, out_skl) == 0) {
+                twd_ttarch2_free(sbuf);
+                return 1;
+            }
+            if (sbuf) twd_ttarch2_free(sbuf);
+        }
+    }
+    if (ps->parent_crcs && ps->parent_count > 0u) {
+        for (uint32_t pi = 0u; pi < ps->parent_count; ++pi) {
+            size_t psz = 0u;
+            void *pbuf = twd_ttarch2_lookup_mounted_crc64_alloc(ps->parent_crcs[pi], &psz);
+            if (pbuf && psz > 0u) {
+                twd_propset_t pps;
+                if (twd_propset_parse_memory(pbuf, psz, &pps) == 0) {
+                    int ok = boot_try_parse_skl_props(&pps, depth + 1, out_skl);
+                    twd_propset_free(&pps);
+                    if (ok) {
+                        twd_ttarch2_free(pbuf);
+                        return 1;
+                    }
+                }
+            }
+            if (pbuf) twd_ttarch2_free(pbuf);
+        }
+    }
+    return 0;
+}
+
+static int32_t boot_find_or_load_agent_rig(twd_boot_loop_state_t *st, const twd_scene_agent_t *ag,
+                                            const char *mesh_name) {
+    if (!st || !ag || ag->name[0] == '\0') return -1;
+    int32_t existing = boot_find_rig_index(st, ag->name);
+    if (existing >= 0) return existing;
+    if (!st->agent_rigs) {
+        st->agent_rigs = (twd_boot_agent_rig_t *)calloc(TWD_BOOT_MAX_RIGS, sizeof(*st->agent_rigs));
+        if (!st->agent_rigs) return -1;
+    }
+    if (st->agent_rig_count >= TWD_BOOT_MAX_RIGS) return -1;
+
+    twd_skeleton_t skl;
+    memset(&skl, 0, sizeof(skl));
+    int loaded = boot_try_parse_skl_props(&ag->props, 0, &skl);
+    if (!loaded && mesh_name && mesh_name[0] != '\0') {
+        char cand[144];
+        boot_copy_trunc(cand, sizeof(cand), mesh_name);
+        char *dot = strrchr(cand, '.');
+        if (dot) *dot = '\0';
+        size_t len = strlen(cand);
+        while (len > 0u && !loaded) {
+            if (len + 5u <= sizeof(cand)) {
+                memcpy(cand + len, ".skl", 5u);
+                if (boot_try_parse_skl_name(cand, &skl)) {
+                    loaded = 1;
+                    break;
+                }
+            }
+            cand[len] = '\0';
+            char *us = strrchr(cand, '_');
+            if (!us) break;
+            *us = '\0';
+            len = (size_t)(us - cand);
+        }
+    }
+    if (!loaded) {
+        if (boot_str_eq_nocase(ag->name, "Clementine")) {
+            loaded = boot_try_parse_skl_name("sk62_clementine400.skl", &skl);
+        } else if (boot_str_eq_nocase(ag->name, "AJ")) {
+            loaded = boot_try_parse_skl_name("sk63_aj.skl", &skl);
+        }
+    }
+    if (!loaded) return -1;
+
+    int32_t ridx = (int32_t)st->agent_rig_count++;
+    twd_boot_agent_rig_t *rig = &st->agent_rigs[ridx];
+    memset(rig, 0, sizeof(*rig));
+    boot_copy_trunc(rig->agent_name, sizeof(rig->agent_name), ag->name);
+    rig->skl = skl;
+    rig->has_skl = 1;
+    twd_skeleton_init_rest_pose(&rig->skl, rig->poses);
+    twd_skeleton_eval_fk(&rig->skl, rig->poses, rig->bone_world);
+    rig->pose_valid = 1;
+    return ridx;
+}
+
+static const twd_anm_t *boot_find_or_load_anm(twd_boot_loop_state_t *st, const twd_chore_clip_t *clip) {
+    if (!st || !clip || (clip->res_crc == 0ULL && clip->res_name[0] == '\0')) return NULL;
+    if (!st->anm_cache) {
+        st->anm_cache = (twd_boot_anm_cache_t *)calloc(TWD_BOOT_MAX_ANM_CACHE, sizeof(*st->anm_cache));
+        if (!st->anm_cache) return NULL;
+    }
+    for (uint32_t i = 0u; i < st->anm_cache_count; ++i) {
+        if (st->anm_cache[i].crc64 == clip->res_crc) {
+            return st->anm_cache[i].valid ? &st->anm_cache[i].anm : NULL;
+        }
+    }
+    if (st->anm_cache_count >= TWD_BOOT_MAX_ANM_CACHE) return NULL;
+    twd_boot_anm_cache_t *ent = &st->anm_cache[st->anm_cache_count++];
+    memset(ent, 0, sizeof(*ent));
+    ent->crc64 = clip->res_crc;
+
+    size_t asz = 0u;
+    void *abuf = (clip->res_crc != 0ULL) ? twd_ttarch2_lookup_mounted_crc64_alloc(clip->res_crc, &asz) : NULL;
+    int from_tt2 = (abuf != NULL);
+    if (!abuf && clip->res_name[0] != '\0') {
+        abuf = twd_asset_read_alloc(clip->res_name, &asz);
+        from_tt2 = 0;
+    }
+    if (abuf && asz > 0u && twd_anm_parse_memory(abuf, asz, &ent->anm) == 0) {
+        ent->valid = 1;
+    }
+    if (abuf) {
+        if (from_tt2) twd_ttarch2_free(abuf);
+        else twd_asset_free(abuf);
+    }
+    return ent->valid ? &ent->anm : NULL;
+}
+
+static void boot_agent_world_transform(const twd_boot_loop_state_t *st, twd_scene_t *sc,
+                                       const twd_scene_agent_t *ag,
+                                       int *out_visible, float out_pos[3],
+                                       float out_rot[4], int *out_has_rot);
+
+static void boot_update_agent_poses(twd_boot_loop_state_t *st, twd_scene_t *psc) {
+    if (!st || !st->agent_rigs || st->agent_rig_count == 0u) return;
+    for (uint32_t ri = 0u; ri < st->agent_rig_count; ++ri) {
+        twd_boot_agent_rig_t *rig = &st->agent_rigs[ri];
+        if (!rig->has_skl) continue;
+        twd_skeleton_init_rest_pose(&rig->skl, rig->poses);
+        if (st->has_scene_chore) {
+            twd_chore_active_clip_t active[16];
+            uint32_t ac = twd_chore_sample_agent_clips(
+                &st->scene_chore, rig->agent_name, st->chore_time_s, active, 16u);
+            for (uint32_t ci = 0u; ci < ac; ++ci) {
+                const twd_anm_t *anm = boot_find_or_load_anm(st, active[ci].clip);
+                if (anm) {
+                    twd_anm_eval_skeleton_pose(
+                        anm, &rig->skl, active[ci].local_time_sec,
+                        active[ci].weight, active[ci].clip->loop, rig->poses);
+                }
+            }
+        }
+        twd_skeleton_eval_fk(&rig->skl, rig->poses, rig->bone_world);
+        rig->pose_valid = 1;
+    }
+    if (psc && st->scene_items) {
+        for (uint32_t ii = 0u; ii < st->scene_item_count; ++ii) {
+            twd_boot_scene_item_t *it = &st->scene_items[ii];
+            if (!it->active || it->attach_bone_crc == 0ULL || it->parent_name[0] == '\0') continue;
+            twd_scene_agent_t *ag = twd_scene_find_agent(psc, it->agent_name);
+            if (!ag) continue;
+            int eff_vis = 1, hrot = 0;
+            float wpos[3], wrot[4];
+            boot_agent_world_transform(st, psc, ag, &eff_vis, wpos, wrot, &hrot);
+            it->world_pos[0] = wpos[0];
+            it->world_pos[1] = wpos[1];
+            it->world_pos[2] = wpos[2];
+            if (hrot) {
+                memcpy(it->world_rot, wrot, sizeof(it->world_rot));
+                it->has_rot = 1;
+            }
+        }
+    }
+}
+
+static void boot_agent_world_transform(const twd_boot_loop_state_t *st, twd_scene_t *sc,
+                                       const twd_scene_agent_t *ag,
                                        int *out_visible, float out_pos[3],
                                        float out_rot[4], int *out_has_rot) {
     int vis = ag->visible ? 1 : 0;
@@ -1388,6 +2159,27 @@ static void boot_agent_world_transform(twd_scene_t *sc, const twd_scene_agent_t 
         twd_scene_agent_t *par = twd_scene_find_agent(sc, cur->parent_name);
         if (!par || par == cur) break;
         if (!par->visible) vis = 0;
+        if (st && cur->attach_bone_crc != 0ULL) {
+            int32_t ridx = boot_find_rig_index(st, par->name);
+            if (ridx >= 0) {
+                const twd_boot_agent_rig_t *rig = &st->agent_rigs[ridx];
+                if (rig->has_skl && rig->pose_valid) {
+                    int bi = twd_skeleton_find_bone(&rig->skl, cur->attach_bone_crc);
+                    if (bi >= 0 && (uint32_t)bi < rig->skl.bone_count) {
+                        const float *bm = rig->bone_world + (size_t)bi * 16u;
+                        float px = out_pos[0], py = out_pos[1], pz = out_pos[2];
+                        out_pos[0] = bm[0] * px + bm[1] * py + bm[2] * pz + bm[3];
+                        out_pos[1] = bm[4] * px + bm[5] * py + bm[6] * pz + bm[7];
+                        out_pos[2] = bm[8] * px + bm[9] * py + bm[10] * pz + bm[11];
+                        float bq[4], nr[4];
+                        boot_mat3_to_quat(bm, bq);
+                        boot_quat_mul(bq, rot, nr);
+                        memcpy(rot, nr, sizeof(rot));
+                        hrot = 1;
+                    }
+                }
+            }
+        }
         if (par->has_rot) {
             float pq[4];
             memcpy(pq, par->rot, sizeof(pq));
@@ -1538,6 +2330,66 @@ static twd_gfx_texture_t *boot_load_mesh_texture(
     return one;
 }
 
+static void boot_populate_item_mat_maps(
+    twd_boot_loop_state_t *st, twd_boot_scene_item_t *it) {
+    if (!st || !st->gfx || !it) return;
+    uint32_t mcnt = it->mesh.texture_count;
+    if (mcnt > TWD_D3DMESH_MAX_TEXTURES) mcnt = TWD_D3DMESH_MAX_TEXTURES;
+    if (it->batch_tex_count > mcnt) {
+        mcnt = it->batch_tex_count;
+        if (mcnt > TWD_D3DMESH_MAX_TEXTURES) mcnt = TWD_D3DMESH_MAX_TEXTURES;
+    }
+    it->mat_map_count = mcnt;
+    it->has_opaque = (mcnt == 0u) ? 1 : 0;
+    it->has_translucent = 0;
+
+    if (it->mesh.batch_count > 0u && it->mesh.batches) {
+        for (uint32_t bi = 0u; bi < it->mesh.batch_count; ++bi) {
+            int32_t mat_idx = it->mesh.batches[bi].material_index;
+            uint32_t mi = (mat_idx >= 0) ? (uint32_t)mat_idx : bi;
+            if (mi >= mcnt) mi = (bi < mcnt) ? bi : 0u;
+            const twd_gfx_texture_t *diff =
+                (mi < it->batch_tex_count && it->batch_tex[mi])
+                ? it->batch_tex[mi] : it->batch_tex[0];
+            uint32_t ac = diff ? twd_gfx_texture_get_alpha_class(diff) : TWD_BLEND_OPAQUE;
+            if (ac == TWD_BLEND_TRANSLUCENT) {
+                it->has_translucent = 1;
+            } else {
+                it->has_opaque = 1;
+            }
+        }
+    } else if (mcnt > 0u) {
+        for (uint32_t mi = 0u; mi < mcnt; ++mi) {
+            uint32_t ac = it->batch_tex[mi]
+                ? twd_gfx_texture_get_alpha_class(it->batch_tex[mi])
+                : TWD_BLEND_OPAQUE;
+            if (ac == TWD_BLEND_TRANSLUCENT) {
+                it->has_translucent = 1;
+            } else {
+                it->has_opaque = 1;
+            }
+        }
+    }
+
+    uint32_t extra_up = 0u;
+    for (uint32_t mi = 0u; mi < mcnt; ++mi) {
+        it->batch_mats[mi].diffuse = it->batch_tex[mi];
+        if (it->mesh.normal_crcs[mi] != 0ULL) {
+            it->batch_mats[mi].normal = boot_acquire_cached_d3dtx_crc64(
+                st, st->gfx, it->mesh.normal_crcs[mi], &extra_up);
+        }
+        if (it->mesh.ink_crcs[mi] != 0ULL) {
+            it->batch_mats[mi].ink = boot_acquire_cached_d3dtx_crc64(
+                st, st->gfx, it->mesh.ink_crcs[mi], &extra_up);
+        }
+        if (it->mesh.detail_crcs[mi] != 0ULL) {
+            it->batch_mats[mi].detail = boot_acquire_cached_d3dtx_crc64(
+                st, st->gfx, it->mesh.detail_crcs[mi], &extra_up);
+        }
+    }
+    if (st->stats) st->stats->boot_textures_loaded += extra_up;
+}
+
 static void boot_free_scene_items(twd_boot_loop_state_t *st) {
     if (!st) return;
     if (st->tex_cache) {
@@ -1562,6 +2414,14 @@ static void boot_free_scene_items(twd_boot_loop_state_t *st) {
         }
         st->scene_item_count = 0u;
     }
+    if (st->agent_rigs) {
+        for (uint32_t ri = 0u; ri < st->agent_rig_count; ++ri) {
+            if (st->agent_rigs[ri].has_skl) {
+                twd_skeleton_free(&st->agent_rigs[ri].skl);
+            }
+        }
+        st->agent_rig_count = 0u;
+    }
     st->scene_loading_more = 0;
     st->scene_load_cursor = 0u;
     st->scene_load_name[0] = '\0';
@@ -1574,30 +2434,173 @@ static void boot_sort_scene_items(twd_boot_loop_state_t *st) {
     for (uint32_t i = 1u; i < st->scene_item_count; ++i) {
         twd_boot_scene_item_t key = st->scene_items[i];
         uint32_t j = i;
-        while (j > 0u && st->scene_items[j - 1u].world_pos[2] > key.world_pos[2]) {
-            st->scene_items[j] = st->scene_items[j - 1u];
+        while (j > 0u) {
+            const twd_boot_scene_item_t *prev = &st->scene_items[j - 1u];
+            /* Draw skybox items first, then sort by world_pos[2]. */
+            int swap = 0;
+            if (key.is_sky && !prev->is_sky) swap = 1;
+            else if (key.is_sky == prev->is_sky && prev->world_pos[2] > key.world_pos[2]) swap = 1;
+            if (!swap) break;
+            st->scene_items[j] = *prev;
             j--;
         }
         st->scene_items[j] = key;
     }
 }
 
-static void boot_add_scene_mesh_bytes(twd_boot_loop_state_t *st, const char *pri_scene,
-                                      const twd_scene_agent_t *ag, const void *mbuf, size_t msz,
-                                      const char *tex_hint, const float wpos[3],
-                                      const float wrot[4], int has_rot) {
+static int boot_lookup_prop_entry_recursive(const twd_scene_agent_t *ag,
+                                          const twd_propset_t *ps,
+                                          const char *key,
+                                          int depth,
+                                          twd_prop_kind_t want_kind,
+                                          twd_prop_entry_t *out_ent) {
+    if (!key || depth > 4) return 0;
+    if (depth == 0 && ag) {
+        const twd_prop_entry_t *ae = twd_propset_find(&ag->props, key);
+        if (ae && (want_kind == TWD_PROP_UNKNOWN || ae->kind == want_kind)) {
+            if (out_ent) *out_ent = *ae;
+            return 1;
+        }
+    }
+    const twd_propset_t *cur = ps ? ps : (ag ? &ag->props : NULL);
+    if (!cur) return 0;
+    if (ps) {
+        const twd_prop_entry_t *pe = twd_propset_find(ps, key);
+        if (pe && (want_kind == TWD_PROP_UNKNOWN || pe->kind == want_kind)) {
+            if (out_ent) *out_ent = *pe;
+            return 1;
+        }
+    }
+    if (cur->parent_crcs && cur->parent_count > 0u) {
+        for (uint32_t pi = 0u; pi < cur->parent_count; ++pi) {
+            size_t psz = 0u;
+            void *pbuf = twd_ttarch2_lookup_mounted_crc64_alloc(cur->parent_crcs[pi], &psz);
+            if (pbuf && psz > 0u) {
+                twd_propset_t pps;
+                if (twd_propset_parse_memory(pbuf, psz, &pps) == 0) {
+                    int found = boot_lookup_prop_entry_recursive(ag, &pps, key, depth + 1, want_kind, out_ent);
+                    twd_propset_free(&pps);
+                    if (found) {
+                        twd_ttarch2_free(pbuf);
+                        return 1;
+                    }
+                }
+            }
+            if (pbuf) twd_ttarch2_free(pbuf);
+        }
+    }
+    return 0;
+}
+
+static int boot_lookup_prop_bool_recursive(const twd_scene_agent_t *ag,
+                                         const twd_propset_t *ps,
+                                         const char *key,
+                                         int depth,
+                                         int *out_val) {
+    twd_prop_entry_t ent;
+    if (boot_lookup_prop_entry_recursive(ag, ps, key, depth, TWD_PROP_BOOL, &ent)) {
+        if (out_val) *out_val = ent.val.b ? 1 : 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int boot_lookup_prop_f32_recursive(const twd_scene_agent_t *ag,
+                                        const twd_propset_t *ps,
+                                        const char *key,
+                                        float *out_val) {
+    twd_prop_entry_t ent;
+    if (boot_lookup_prop_entry_recursive(ag, ps, key, 0, TWD_PROP_F32, &ent)) {
+        if (out_val) *out_val = ent.val.f32;
+        return 1;
+    }
+    if (boot_lookup_prop_entry_recursive(ag, ps, key, 0, TWD_PROP_F64, &ent)) {
+        if (out_val) *out_val = (float)ent.val.f64;
+        return 1;
+    }
+    return 0;
+}
+
+static int boot_lookup_prop_vec4_recursive(const twd_scene_agent_t *ag,
+                                         const twd_propset_t *ps,
+                                         const char *key,
+                                         float out_rgba[4]) {
+    twd_prop_entry_t ent;
+    if (boot_lookup_prop_entry_recursive(ag, ps, key, 0, TWD_PROP_VEC4, &ent)) {
+        if (out_rgba) memcpy(out_rgba, ent.val.vec, 4u * sizeof(float));
+        return 1;
+    }
+    if (boot_lookup_prop_entry_recursive(ag, ps, key, 0, TWD_PROP_VEC3, &ent)) {
+        if (out_rgba) {
+            out_rgba[0] = ent.val.vec[0];
+            out_rgba[1] = ent.val.vec[1];
+            out_rgba[2] = ent.val.vec[2];
+            out_rgba[3] = 1.0f;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static int boot_is_mesh_visible_for_agent(const twd_scene_agent_t *ag,
+                                          const twd_propset_t *parent_ps,
+                                          const char *mesh_name) {
+    if (!ag || !mesh_name || mesh_name[0] == '\0') return 1;
+    const char *base = mesh_name;
+    for (const char *s = mesh_name; *s; ++s) {
+        if (*s == '/' || *s == '\\') base = s + 1;
+    }
+    size_t bl = strlen(base);
+    if (bl >= 8u && strcmp(base + bl - 8u, ".d3dmesh") == 0) bl -= 8u;
+    if (bl == 0u || bl > 128u) return 1;
+    char key[160];
+    int kl = snprintf(key, sizeof(key), "Mesh %.*s - Visible", (int)bl, base);
+    if (kl <= 0 || (size_t)kl >= sizeof(key)) return 1;
+    int vis = 1;
+    if (boot_lookup_prop_bool_recursive(ag, parent_ps, key, 0, &vis)) {
+        return vis;
+    }
+    return 1;
+}
+
+static void boot_add_scene_mesh_bytes_ex(twd_boot_loop_state_t *st, const char *pri_scene,
+                                         const twd_scene_agent_t *ag,
+                                         const twd_propset_t *parent_ps,
+                                         const void *mbuf, size_t msz,
+                                         const char *tex_hint, const float wpos[3],
+                                         const float wrot[4], int has_rot) {
     if (!st || !st->gfx || !st->scene_items || !mbuf || msz == 0u) return;
     if (st->scene_item_count >= TWD_BOOT_MAX_SCENE_ITEMS) return;
     twd_boot_scene_item_t *it = &st->scene_items[st->scene_item_count];
     memset(it, 0, sizeof(*it));
-    if (twd_d3dmesh_parse_memory(mbuf, msz, &it->mesh) == 0 &&
-        twd_d3dmesh_upload_gfx(st->gfx, &it->mesh, &it->gpu) == 0) {
+    if (twd_d3dmesh_parse_memory(mbuf, msz, &it->mesh) == 0) {
+        const char *mname_chk = (it->mesh.name[0] != '\0') ? it->mesh.name : tex_hint;
+        if (!boot_is_mesh_visible_for_agent(ag, parent_ps, mname_chk)) {
+            twd_d3dmesh_free(&it->mesh);
+            return;
+        }
+        if (twd_d3dmesh_upload_gfx(st->gfx, &it->mesh, &it->gpu) != 0) {
+            twd_d3dmesh_free(&it->mesh);
+            return;
+        }
         uint32_t up_cnt = 0u;
         it->batch_tex_count = boot_load_mesh_textures(
             st, st->gfx, &it->mesh, tex_hint ? tex_hint : ag->name,
             it->batch_tex, TWD_D3DMESH_MAX_TEXTURES, &up_cnt);
         if (st->stats) st->stats->boot_textures_loaded += up_cnt;
+        boot_populate_item_mat_maps(st, it);
         boot_copy_trunc(it->agent_name, sizeof(it->agent_name), ag->name);
+        boot_copy_trunc(it->parent_name, sizeof(it->parent_name), ag->parent_name);
+        it->attach_bone_crc = ag->attach_bone_crc;
+        it->local_pos[0] = ag->pos[0];
+        it->local_pos[1] = ag->pos[1];
+        it->local_pos[2] = ag->pos[2];
+        if (ag->has_rot) {
+            memcpy(it->local_rot, ag->rot, sizeof(it->local_rot));
+            it->has_local_rot = 1;
+        } else {
+            it->local_rot[3] = 1.0f;
+        }
         it->world_pos[0] = wpos[0];
         it->world_pos[1] = wpos[1];
         it->world_pos[2] = wpos[2];
@@ -1610,14 +2613,51 @@ static void boot_add_scene_mesh_bytes(twd_boot_loop_state_t *st, const char *pri
         it->scale[0] = ag->scale[0] > 0.0f ? ag->scale[0] : 1.0f;
         it->scale[1] = ag->scale[1] > 0.0f ? ag->scale[1] : 1.0f;
         it->scale[2] = ag->scale[2] > 0.0f ? ag->scale[2] : 1.0f;
+        it->rig_index = -1;
+        if (it->mesh.bone_count > 0u) {
+            const char *mhint = (it->mesh.name[0] != '\0') ? it->mesh.name : tex_hint;
+            it->rig_index = boot_find_or_load_agent_rig(st, ag, mhint);
+        }
         it->is_bg = (!boot_is_gameplay_3d(st, pri_scene) &&
                      (strstr(ag->name, "Background") != NULL || wpos[2] <= -8.0f)) ? 1 : 0;
+        it->is_sky = (boot_str_ci_contains(ag->name, "skydome") ||
+                      boot_str_ci_contains(ag->name, "skybox")) ? 1 : 0;
+        it->tint_rgba[0] = 255u;
+        it->tint_rgba[1] = 255u;
+        it->tint_rgba[2] = 255u;
+        it->tint_rgba[3] = 255u;
+        if (it->is_sky && ag) {
+            static const uint64_t k_sky_tint_keys[3] = {
+                0xd3ad2aae7f64b44dULL, /* obj_skydome warm sunset */
+                0x6ad85ec26c52636dULL, /* obj_skydomeOverheadClouds tint */
+                0x3e2c0658d7a83abdULL  /* obj_skydomeSun tint */
+            };
+            for (size_t ki = 0u; ki < 3u; ++ki) {
+                const twd_prop_entry_t *ke = twd_propset_find_crc(&ag->props, k_sky_tint_keys[ki]);
+                if (ke && ke->kind == TWD_PROP_VEC4) {
+                    for (int c = 0; c < 4; ++c) {
+                        float v = ke->val.vec[c];
+                        if (v < 0.0f) v = 0.0f;
+                        if (v > 1.0f) v = 1.0f;
+                        it->tint_rgba[c] = (uint8_t)(v * 255.0f + 0.5f);
+                    }
+                    break;
+                }
+            }
+        }
         it->active = 1;
         st->scene_item_count++;
         if (st->stats) st->stats->boot_meshes_loaded++;
     } else {
         twd_d3dmesh_free(&it->mesh);
     }
+}
+
+static void boot_add_scene_mesh_bytes(twd_boot_loop_state_t *st, const char *pri_scene,
+                                      const twd_scene_agent_t *ag, const void *mbuf, size_t msz,
+                                      const char *tex_hint, const float wpos[3],
+                                      const float wrot[4], int has_rot) {
+    boot_add_scene_mesh_bytes_ex(st, pri_scene, ag, NULL, mbuf, msz, tex_hint, wpos, wrot, has_rot);
 }
 
 static void boot_add_scene_mesh_item(twd_boot_loop_state_t *st, const char *pri_scene,
@@ -1631,6 +2671,58 @@ static void boot_add_scene_mesh_item(twd_boot_loop_state_t *st, const char *pri_
         boot_add_scene_mesh_bytes(st, pri_scene, ag, mbuf, msz, tex_hint, wpos, wrot, has_rot);
         twd_asset_free(mbuf);
     }
+}
+
+static uint64_t boot_rd_u64_le(const uint8_t *p) {
+    uint64_t lo = (uint64_t)p[0] | ((uint64_t)p[1] << 8) | ((uint64_t)p[2] << 16) | ((uint64_t)p[3] << 24);
+    uint64_t hi = (uint64_t)p[4] | ((uint64_t)p[5] << 8) | ((uint64_t)p[6] << 16) | ((uint64_t)p[7] << 24);
+    return lo | (hi << 32);
+}
+
+static uint32_t boot_rd_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int boot_resolve_prop_mesh_list_bytes(twd_boot_loop_state_t *st, const char *pri,
+                                             const twd_scene_agent_t *ag,
+                                             const uint8_t *buf, size_t sz,
+                                             const float wpos[3], const float wrot[4], int has_rot) {
+    /* Scan raw PropertySet bytes for DCArray<Handle<D3DMesh>> ("D3D Mesh List"):
+     * [u64 type=0x540181f155761548][u32 count=1][u64 key=0x35295c4882d6f1da][u32 n_handles][u64 handles[n]] */
+    if (!buf || sz < 24u) return 0;
+    const uint64_t k_mesh_arr_type = 0x540181f155761548ULL;
+    const uint64_t k_mesh_list_key = 0x35295c4882d6f1daULL;
+    int added = 0;
+    for (size_t off = 0u; off + 24u <= sz; ++off) {
+        if (boot_rd_u64_le(buf + off) != k_mesh_arr_type) continue;
+        uint32_t prop_cnt = boot_rd_u32_le(buf + off + 8u);
+        if (prop_cnt == 0u || prop_cnt > 16u) continue;
+        if (boot_rd_u64_le(buf + off + 12u) != k_mesh_list_key) continue;
+        uint32_t n = boot_rd_u32_le(buf + off + 20u);
+        size_t pos = off + 24u;
+        if (n == 0u || n > 128u || (size_t)n * 8u > sz - pos) continue;
+        twd_propset_t parsed_ps;
+        int has_ps = (twd_propset_parse_memory(buf, sz, &parsed_ps) == 0) ? 1 : 0;
+        for (uint32_t hi = 0u; hi < n; ++hi) {
+            uint64_t mcrc = boot_rd_u64_le(buf + pos + (size_t)hi * 8u);
+            if (mcrc == 0ULL) continue;
+            size_t msz = 0u;
+            void *mbuf = twd_ttarch2_lookup_mounted_crc64_alloc(mcrc, &msz);
+            if (mbuf && msz >= 16u &&
+                (memcmp(mbuf, "6VSM", 4u) == 0 || memcmp(mbuf, "5VSM", 4u) == 0)) {
+                uint32_t before = st->scene_item_count;
+                boot_add_scene_mesh_bytes_ex(
+                    st, pri, ag, has_ps ? &parsed_ps : NULL, mbuf, msz,
+                    ag->name, wpos, wrot, has_rot);
+                if (st->scene_item_count > before) added++;
+            }
+            if (mbuf) twd_ttarch2_free(mbuf);
+        }
+        if (has_ps) twd_propset_free(&parsed_ps);
+        if (added > 0) return added;
+        return has_ps ? 1 : 0;
+    }
+    return 0;
 }
 
 static int boot_resolve_propset_mesh(twd_boot_loop_state_t *st, const char *pri,
@@ -1659,6 +2751,11 @@ static int boot_resolve_propset_mesh(twd_boot_loop_state_t *st, const char *pri,
             size_t psz = 0u;
             void *pbuf = twd_ttarch2_lookup_mounted_crc64_alloc(ps->parent_crcs[pi], &psz);
             if (pbuf && psz > 0u) {
+                if (boot_resolve_prop_mesh_list_bytes(
+                        st, pri, ag, (const uint8_t *)pbuf, psz, wpos, wrot, has_rot) > 0) {
+                    twd_ttarch2_free(pbuf);
+                    return 1;
+                }
                 twd_propset_t pps;
                 if (twd_propset_parse_memory(pbuf, psz, &pps) == 0) {
                     int ok = boot_resolve_propset_mesh(st, pri, ag, &pps, depth + 1, wpos, wrot, has_rot);
@@ -1698,7 +2795,7 @@ static void boot_populate_scene_step(twd_boot_loop_state_t *st, uint64_t budget_
         int eff_vis = 1;
         float wpos[3], wrot[4];
         int has_rot = 0;
-        boot_agent_world_transform(psc, ag, &eff_vis, wpos, wrot, &has_rot);
+        boot_agent_world_transform(st, psc, ag, &eff_vis, wpos, wrot, &has_rot);
         if (!eff_vis) continue;
         if (!is_3d) {
             if (strcmp(pri, "ui_menuMain.scene") == 0 && strcmp(ag->name, "ui_diorama_frame") == 0) {
@@ -1743,6 +2840,7 @@ static void boot_populate_scene_step(twd_boot_loop_state_t *st, uint64_t budget_
                     "sk62_clementine400_hands.d3dmesh"
                 };
                 for (size_t cp = 0u; cp < sizeof(k_clem_parts) / sizeof(k_clem_parts[0]); ++cp) {
+                    if (!boot_is_mesh_visible_for_agent(ag, NULL, k_clem_parts[cp])) continue;
                     boot_add_scene_mesh_item(st, pri, ag, k_clem_parts[cp], k_clem_parts[cp],
                                              wpos, wrot, has_rot);
                 }
@@ -1762,6 +2860,7 @@ static void boot_populate_scene_step(twd_boot_loop_state_t *st, uint64_t budget_
     }
 
     st->scene_loading_more = 0;
+    boot_update_agent_poses(st, psc);
     boot_sort_scene_items(st);
 #ifdef __ANDROID__
     twd_log("TWD-Final", "Scene ready: '%s' items=%u tex_cache=%u refs=%u agents=%u",
@@ -1771,6 +2870,7 @@ static void boot_populate_scene_step(twd_boot_loop_state_t *st, uint64_t budget_
 
 static void boot_populate_scene_items(twd_boot_loop_state_t *st) {
     if (!st || !st->scenes) return;
+    st->env_dirty = 1;
     boot_free_scene_items(st);
     const char *pri = twd_scene_mgr_primary_name(st->scenes);
     twd_scene_t *psc = pri ? twd_scene_mgr_find(st->scenes, pri) : NULL;
@@ -1795,7 +2895,11 @@ static void boot_populate_scene_items(twd_boot_loop_state_t *st) {
     st->scene_load_cursor = 0u;
     st->scene_loading_more = 0;
     boot_copy_trunc(st->scene_load_name, sizeof(st->scene_load_name), pri);
-    boot_populate_scene_step(st, boot_is_gameplay_3d(st, pri) ? 40000000ULL : 0ULL);
+    boot_populate_scene_step(
+        st,
+        (boot_is_gameplay_3d(st, pri) && !st->cfg.audit_skeletal &&
+         !(st->cfg.dump_ppm_path && st->cfg.dump_ppm_path[0] != '\0'))
+            ? 40000000ULL : 0ULL);
 }
 
 static void boot_layout_menu_buttons(twd_boot_loop_state_t *st) {
@@ -1921,14 +3025,168 @@ static void boot_populate_menu_buttons(twd_boot_loop_state_t *st, const char *sc
 
 static void boot_advance_dialogue(twd_boot_loop_state_t *st, int step_forward);
 
+static void boot_set_agent_visible_live(twd_boot_loop_state_t *st, const char *agent_name, int vis) {
+    if (!st || !agent_name || agent_name[0] == '\0') return;
+    if (st->scenes) {
+        twd_scene_agent_t *ag = twd_scene_mgr_find_agent(st->scenes, agent_name, NULL);
+        if (ag) ag->visible = vis ? 1 : 0;
+    }
+    if (st->scene_items) {
+        for (uint32_t ii = 0u; ii < st->scene_item_count; ++ii) {
+            if (boot_str_eq_nocase(st->scene_items[ii].agent_name, agent_name)) {
+                st->scene_items[ii].active = vis ? 1 : 0;
+            }
+        }
+    }
+    st->env_dirty = 1;
+}
+
+static void boot_set_agent_mesh_visible_live(twd_boot_loop_state_t *st, const char *agent_name,
+                                             const char *prop_key, int vis) {
+    if (!st || !st->scene_items || !agent_name || !prop_key) return;
+    if (strncmp(prop_key, "Mesh ", 5u) != 0) return;
+    const char *suf = strstr(prop_key + 5u, " - Visible");
+    if (!suf || suf <= prop_key + 5u) return;
+    size_t stem_len = (size_t)(suf - (prop_key + 5u));
+    for (uint32_t ii = 0u; ii < st->scene_item_count; ++ii) {
+        twd_boot_scene_item_t *it = &st->scene_items[ii];
+        if (!boot_str_eq_nocase(it->agent_name, agent_name)) continue;
+        if (strncmp(it->mesh.name, prop_key + 5u, stem_len) == 0 &&
+            (it->mesh.name[stem_len] == '\0' || strcmp(it->mesh.name + stem_len, ".d3dmesh") == 0)) {
+            it->active = vis ? 1 : 0;
+        }
+    }
+}
+
+static int lua_callback_on_logic_ready_add(
+    twd_lua_vm_t *vm, void *user, int argc, const twd_lua_val_t *argv, twd_lua_val_t *ret) {
+    (void)vm;
+    twd_boot_loop_state_t *st = (twd_boot_loop_state_t *)user;
+    if (st && st->logic_ready_cb_count < 8u) {
+        for (int ai = 0; ai < argc; ++ai) {
+            if (argv[ai].kind == TWD_LUA_T_CLOSURE || argv[ai].kind == TWD_LUA_T_CFUNC) {
+                st->logic_ready_cbs[st->logic_ready_cb_count++] = argv[ai];
+                break;
+            }
+        }
+    }
+    if (ret) { ret->kind = TWD_LUA_T_BOOL; ret->u.b = 1; }
+    return 0;
+}
+
+static int lua_chore_stop(
+    twd_lua_vm_t *vm, void *user, int argc, const twd_lua_val_t *argv, twd_lua_val_t *ret) {
+    (void)vm; (void)argc; (void)argv;
+    twd_boot_loop_state_t *st = (twd_boot_loop_state_t *)user;
+    if (st) {
+        st->chore_time_s = 0.0f;
+        st->chore_name[0] = '\0';
+        if (st->has_scene_chore) {
+            twd_chore_free(&st->scene_chore);
+            st->has_scene_chore = 0;
+        }
+    }
+    if (ret) { ret->kind = TWD_LUA_T_BOOL; ret->u.b = 1; }
+    return 0;
+}
+
+static int lua_camera_activate(
+    twd_lua_vm_t *vm, void *user, int argc, const twd_lua_val_t *argv, twd_lua_val_t *ret) {
+    (void)vm;
+    twd_boot_loop_state_t *st = (twd_boot_loop_state_t *)user;
+    int ok = 0;
+    if (st && argc >= 1 && argv[0].kind == TWD_LUA_T_STR && argv[0].u.str) {
+        boot_copy_trunc(st->active_camera, sizeof(st->active_camera), argv[0].u.str);
+        st->env_dirty = 1;
+        (void)twd_kv_set("scene", "active_camera", st->active_camera);
+        ok = 1;
+    }
+    if (ret) { ret->kind = TWD_LUA_T_BOOL; ret->u.b = ok; }
+    return 0;
+}
+
+static int lua_controller_is_playing(
+    twd_lua_vm_t *vm, void *user, int argc, const twd_lua_val_t *argv, twd_lua_val_t *ret) {
+    (void)vm; (void)argc; (void)argv;
+    const twd_boot_loop_state_t *st = (const twd_boot_loop_state_t *)user;
+    int playing = (st && st->has_scene_chore &&
+                   st->chore_time_s < st->scene_chore.length_sec) ? 1 : 0;
+    if (ret) { ret->kind = TWD_LUA_T_BOOL; ret->u.b = playing; }
+    return 0;
+}
+
 static int lua_dlg_set_node(twd_lua_vm_t *vm, void *user, int argc, const twd_lua_val_t *argv, twd_lua_val_t *ret) {
     (void)vm;
     twd_boot_loop_state_t *st = (twd_boot_loop_state_t *)user;
-    if (st && argc >= 1 && argv[0].kind == TWD_LUA_T_STR && argv[0].u.str) {
-        boot_copy_trunc(st->dlg_node, sizeof(st->dlg_node), argv[0].u.str);
+    const char *node = NULL;
+    if (argc >= 2 && argv[1].kind == TWD_LUA_T_STR && argv[1].u.str && argv[1].u.str[0] != '\0') {
+        node = argv[1].u.str;
+    } else if (argc >= 1 && argv[0].kind == TWD_LUA_T_STR && argv[0].u.str && argv[0].u.str[0] != '\0') {
+        node = argv[0].u.str;
+    }
+    if (st && node) {
+        boot_copy_trunc(st->dlg_node, sizeof(st->dlg_node), node);
         (void)twd_kv_set("scene", "dialog_node", st->dlg_node);
+        (void)boot_play_scene_chore(st, st->dlg_node);
     }
     if (ret) { ret->kind = TWD_LUA_T_BOOL; ret->u.b = 1; }
+    return 0;
+}
+
+static int lua_agent_set_property(twd_lua_vm_t *vm, void *user, int argc, const twd_lua_val_t *argv, twd_lua_val_t *ret) {
+    (void)vm;
+    twd_boot_loop_state_t *st = (twd_boot_loop_state_t *)user;
+    int ok = 0;
+    if (st && argc >= 3 && argv[0].kind == TWD_LUA_T_STR && argv[0].u.str &&
+        argv[1].kind == TWD_LUA_T_STR && argv[1].u.str) {
+        const char *aname = argv[0].u.str;
+        const char *pname = argv[1].u.str;
+        int bval = (argv[2].kind == TWD_LUA_T_BOOL)
+            ? (argv[2].u.b ? 1 : 0)
+            : ((argv[2].kind == TWD_LUA_T_NUM) ? (argv[2].u.num != 0.0f ? 1 : 0) : -1);
+        if (bval >= 0) {
+            if (boot_str_eq_nocase(pname, "Visible") ||
+                boot_str_eq_nocase(pname, "Runtime: Visible") ||
+                boot_str_eq_nocase(pname, "Render Hidden")) {
+                int vis = boot_str_eq_nocase(pname, "Render Hidden") ? !bval : bval;
+                boot_set_agent_visible_live(st, aname, vis);
+            } else {
+                boot_set_agent_mesh_visible_live(st, aname, pname, bval);
+            }
+            (void)twd_kv_set(aname, pname, bval ? "1" : "0");
+            st->env_dirty = 1;
+            ok = 1;
+        } else if (argv[2].kind == TWD_LUA_T_STR && argv[2].u.str) {
+            (void)twd_kv_set(aname, pname, argv[2].u.str);
+            ok = 1;
+        }
+    }
+    if (ret) { ret->kind = TWD_LUA_T_BOOL; ret->u.b = ok; }
+    return 0;
+}
+
+static int lua_agent_hide(twd_lua_vm_t *vm, void *user, int argc, const twd_lua_val_t *argv, twd_lua_val_t *ret) {
+    (void)vm;
+    twd_boot_loop_state_t *st = (twd_boot_loop_state_t *)user;
+    int ok = 0;
+    if (st && argc >= 1 && argv[0].kind == TWD_LUA_T_STR && argv[0].u.str) {
+        int hide = (argc >= 2 && argv[1].kind == TWD_LUA_T_BOOL) ? (argv[1].u.b ? 1 : 0) : 1;
+        boot_set_agent_visible_live(st, argv[0].u.str, !hide);
+        ok = 1;
+    }
+    if (ret) { ret->kind = TWD_LUA_T_BOOL; ret->u.b = ok; }
+    return 0;
+}
+
+static int lua_agent_show(twd_lua_vm_t *vm, void *user, int argc, const twd_lua_val_t *argv, twd_lua_val_t *ret) {
+    (void)vm;
+    twd_boot_loop_state_t *st = (twd_boot_loop_state_t *)user;
+    int ok = 0;
+    if (st && argc >= 1 && argv[0].kind == TWD_LUA_T_STR && argv[0].u.str) {
+        boot_set_agent_visible_live(st, argv[0].u.str, 1);
+        ok = 1;
+    }
+    if (ret) { ret->kind = TWD_LUA_T_BOOL; ret->u.b = ok; }
     return 0;
 }
 
@@ -1970,12 +3228,26 @@ static void boot_register_lua_api(twd_lua_vm_t *lvm, twd_boot_loop_state_t *st, 
     (void)twd_lua_vm_register(lvm, "SceneAddAgent", lua_scene_add_agent, st->scenes);
     (void)twd_lua_vm_register(lvm, "AgentFind", lua_agent_find, st->scenes);
     (void)twd_lua_vm_register(lvm, "AgentSetPos", lua_agent_set_pos, st->scenes);
+    (void)twd_lua_vm_register(lvm, "AgentHide", lua_agent_hide, st);
+    (void)twd_lua_vm_register(lvm, "AgentShow", lua_agent_show, st);
+    (void)twd_lua_vm_register(lvm, "IsDebugBuild", lua_ret_const_bool, NULL);
     (void)twd_lua_vm_register(lvm, "Game_SetSceneDialogNode", lua_dlg_set_node, st);
     (void)twd_lua_vm_register(lvm, "Game_RunSceneDialog", lua_dlg_set_node, st);
+    (void)twd_lua_vm_register(lvm, "DialogRun", lua_dlg_set_node, st);
+    (void)twd_lua_vm_register(lvm, "Dialog_StopBackground", lua_ret_nil, NULL);
     (void)twd_lua_vm_register(lvm, "Game_GetLoaded", lua_ret_const_bool, (void *)(uintptr_t)1u);
     (void)twd_lua_vm_register(lvm, "Game_GetSkipEnterCutscenes", lua_ret_const_bool, NULL);
+    (void)twd_lua_vm_register(lvm, "Game_IsPaused", lua_ret_const_bool, NULL);
     (void)twd_lua_vm_register(lvm, "Game_GetPlayerDialog", lua_ret_nil, NULL);
     (void)twd_lua_vm_register(lvm, "DlgPreloadAll", lua_ret_nil, NULL);
+    (void)twd_lua_vm_register(lvm, "CameraActivate", lua_camera_activate, st);
+    (void)twd_lua_vm_register(lvm, "ControllerIsPlaying", lua_controller_is_playing, st);
+    (void)twd_lua_vm_register(lvm, "ControllerSetSoundVolume", lua_ret_nil, NULL);
+    (void)twd_lua_vm_set_table_cfunc(lvm, "Callback_OnLogicReady", "Add",
+                                     lua_callback_on_logic_ready_add, st);
+    (void)twd_lua_vm_set_table_cfunc(lvm, "Callback_OnDeath", "Add",
+                                     lua_ret_nil, NULL);
+    (void)twd_lua_vm_set_global_str(lvm, "kGameSelectable", "kGameSelectable");
     (void)twd_lua_vm_register(lvm, "LogicGet", lua_logic_get, NULL);
     (void)twd_lua_vm_register(lvm, "LogicSet", lua_logic_set, NULL);
     (void)twd_lua_vm_register(lvm, "Input_IsKeyDown", lua_input_is_key_down, NULL);
@@ -1995,6 +3267,7 @@ static void boot_register_lua_api(twd_lua_vm_t *lvm, twd_boot_loop_state_t *st, 
     (void)twd_lua_vm_register(lvm, "DoFile", lua_load_script, bctx);
     (void)twd_lua_vm_register(lvm, "ChorePlay", lua_chore_play, st);
     (void)twd_lua_vm_register(lvm, "ChorePlayAndWait", lua_chore_play, st);
+    (void)twd_lua_vm_register(lvm, "ChoreStop", lua_chore_stop, st);
     (void)twd_lua_vm_register(lvm, "GameMode", lua_game_mode, bctx);
     (void)twd_lua_vm_register(lvm, "require", lua_require, bctx);
     (void)twd_lua_vm_register(lvm, "ResourceExists", lua_resource_exists, NULL);
@@ -2013,6 +3286,7 @@ static void boot_register_lua_api(twd_lua_vm_t *lvm, twd_boot_loop_state_t *st, 
     (void)twd_lua_vm_register(lvm, "DebugMenu_ToggleButtons", lua_ret_nil, NULL);
     (void)twd_lua_vm_register(lvm, "OverlayShowLoadingScreen", lua_ret_nil, NULL);
     (void)twd_lua_vm_register(lvm, "SceneSetTimeScale", lua_ret_nil, NULL);
+    (void)twd_lua_vm_register(lvm, "SceneGetTimeScale", lua_ret_const_num1, NULL);
     (void)twd_lua_vm_register(lvm, "InputMapperAddEvent", lua_ret_nil, NULL);
     (void)twd_lua_vm_register(lvm, "ThreadStart", lua_ret_nil, NULL);
     (void)twd_lua_vm_register(lvm, "Vector", lua_ret_nil, NULL);
@@ -2021,7 +3295,7 @@ static void boot_register_lua_api(twd_lua_vm_t *lvm, twd_boot_loop_state_t *st, 
     (void)twd_lua_vm_register(lvm, "CreateResource", lua_ret_nil, NULL);
     (void)twd_lua_vm_register(lvm, "PropertyGet", lua_ret_nil, NULL);
     (void)twd_lua_vm_register(lvm, "PropertySet", lua_ret_nil, NULL);
-    (void)twd_lua_vm_register(lvm, "AgentSetProperty", lua_ret_nil, NULL);
+    (void)twd_lua_vm_register(lvm, "AgentSetProperty", lua_agent_set_property, st);
     (void)twd_lua_vm_register(lvm, "TextSet", lua_ret_nil, NULL);
     (void)twd_lua_vm_register(lvm, "Preload_SetSubProjectShaderPack", lua_ret_nil, NULL);
     (void)twd_lua_vm_register(lvm, "PlatformAppleTV_RemoveAssetPack", lua_ret_nil, NULL);
@@ -2146,8 +3420,22 @@ static void boot_advance_dialogue(twd_boot_loop_state_t *st, int step_forward) {
     }
 }
 
+static void boot_free_scene_lua(twd_boot_loop_state_t *st) {
+    if (!st) return;
+    st->logic_ready_cb_count = 0u;
+    memset(st->logic_ready_cbs, 0, sizeof(st->logic_ready_cbs));
+    if (st->scene_lua) {
+        twd_lua_vm_destroy(st->scene_lua);
+        st->scene_lua = NULL;
+    }
+    free(st->scene_lua_ctx);
+    st->scene_lua_ctx = NULL;
+    st->scene_base_name[0] = '\0';
+}
+
 static void boot_start_gameplay_scene(twd_boot_loop_state_t *st, const char *scene_name) {
     if (!st || !scene_name) return;
+    boot_free_scene_lua(st);
     if (st->has_scene_dlog) {
         twd_dlog_free(&st->scene_dlog);
         st->has_scene_dlog = 0;
@@ -2161,12 +3449,14 @@ static void boot_start_gameplay_scene(twd_boot_loop_state_t *st, const char *sce
         st->has_scene_landb = 0;
     }
     st->chore_time_s = 0.0f;
+    st->chore_name[0] = '\0';
     st->dlg_cursor = 0u;
     st->dlg_step = 0u;
     st->dlg_speaker[0] = '\0';
     st->dlg_line[0] = '\0';
     st->dlg_node[0] = '\0';
     st->dlg_choices_open = 0;
+    st->env_dirty = 1;
 
     const char *base = scene_name;
     if (strncmp(base, "adv_", 4u) == 0) base += 4u;
@@ -2176,27 +3466,46 @@ static void boot_start_gameplay_scene(twd_boot_loop_state_t *st, const char *sce
         char base_name[96];
         memcpy(base_name, base, blen);
         base_name[blen] = '\0';
+        boot_copy_trunc(st->scene_base_name, sizeof(st->scene_base_name), base_name);
 
         char lua_name[112];
         memcpy(lua_name, base_name, blen);
         memcpy(lua_name + blen, ".lua", 5u);
         if (twd_ttarch2_exists_mounted(lua_name)) {
-            twd_lua_vm_t *svm = twd_lua_vm_create();
-            if (svm) {
-                boot_lua_ctx_t bctx;
-                memset(&bctx, 0, sizeof(bctx));
-                boot_register_lua_api(svm, st, &bctx);
-                if (twd_lua_vm_exec_vfs(svm, lua_name) == 0) {
-                    if (st->stats) st->stats->boot_scripts_executed += twd_lua_vm_executed_count(svm);
-                    (void)twd_kv_set("scene", "script_loaded", lua_name);
-                    if (twd_lua_vm_get_global(svm, base_name) != NULL) {
-                        (void)twd_lua_vm_call_global(svm, base_name, 0, NULL, NULL);
+            st->scene_lua = twd_lua_vm_create();
+            st->scene_lua_ctx = (boot_lua_ctx_t *)calloc(1u, sizeof(*st->scene_lua_ctx));
+            if (st->scene_lua && st->scene_lua_ctx) {
+                boot_register_lua_api(st->scene_lua, st, st->scene_lua_ctx);
+                (void)twd_lua_vm_set_global_str(st->scene_lua, "kScene", scene_name);
+                (void)twd_lua_vm_set_global_str(st->scene_lua, "kScript", base_name);
+                if (twd_lua_vm_exec_vfs(st->scene_lua, lua_name) == 0) {
+                    if (st->stats) {
+                        st->stats->boot_scripts_executed += twd_lua_vm_executed_count(st->scene_lua);
                     }
-                    if (twd_lua_vm_get_global(svm, "OnLogicReady") != NULL) {
-                        (void)twd_lua_vm_call_global(svm, "OnLogicReady", 0, NULL, NULL);
+                    (void)twd_kv_set("scene", "script_loaded", lua_name);
+                    if (twd_lua_vm_get_global(st->scene_lua, base_name) != NULL) {
+                        (void)twd_lua_vm_call_global(st->scene_lua, base_name, 0, NULL, NULL);
+                    } else if (base_name[0] >= 'a' && base_name[0] <= 'z') {
+                        char cap_name[96];
+                        memcpy(cap_name, base_name, blen + 1u);
+                        cap_name[0] = (char)(cap_name[0] - ('a' - 'A'));
+                        if (twd_lua_vm_get_global(st->scene_lua, cap_name) != NULL) {
+                            (void)twd_lua_vm_call_global(st->scene_lua, cap_name, 0, NULL, NULL);
+                        }
+                    }
+                    if (st->logic_ready_cb_count > 0u) {
+                        for (uint32_t ci = 0u; ci < st->logic_ready_cb_count; ++ci) {
+                            (void)twd_lua_vm_call_val(st->scene_lua, &st->logic_ready_cbs[ci], 0, NULL, NULL);
+                        }
+                        (void)twd_kv_set("scene", "logic_ready_ran", "1");
+                    } else if (twd_lua_vm_get_global(st->scene_lua, "OnLogicReady") != NULL) {
+                        (void)twd_lua_vm_call_global(st->scene_lua, "OnLogicReady", 0, NULL, NULL);
+                        (void)twd_kv_set("scene", "logic_ready_ran", "1");
                     }
                 }
-                twd_lua_vm_destroy(svm);
+            } else {
+                boot_free_scene_lua(st);
+                boot_copy_trunc(st->scene_base_name, sizeof(st->scene_base_name), base_name);
             }
         }
 
@@ -2241,25 +3550,9 @@ static void boot_start_gameplay_scene(twd_boot_loop_state_t *st, const char *sce
                 if (lbuf) twd_asset_free(lbuf);
             }
         }
-        /* Load opening cutscene choreography if present */
-        {
-            char ch_name[144];
-            static const char k_cpfx[] = "env_";
-            static const char k_csuf[] = "_act1_cs_enterStation_1.chore";
-            if (4u + blen + sizeof(k_csuf) <= sizeof(ch_name)) {
-                memcpy(ch_name, k_cpfx, 4u);
-                memcpy(ch_name + 4u, base_name, blen);
-                memcpy(ch_name + 4u + blen, k_csuf, sizeof(k_csuf));
-                size_t csz = 0u;
-                void *cbuf = twd_asset_read_alloc(ch_name, &csz);
-                if (cbuf && csz > 0u && twd_chore_parse_memory(cbuf, csz, &st->scene_chore) == 0) {
-                    st->has_scene_chore = 1;
-                    (void)twd_kv_set("scene", "chore", ch_name);
-                    twd_scene_t *psc = st->scenes ? twd_scene_mgr_find(st->scenes, scene_name) : NULL;
-                    if (psc) twd_chore_apply_scene(&st->scene_chore, 0.0f, psc);
-                }
-                if (cbuf) twd_asset_free(cbuf);
-            }
+        /* Load opening cutscene choreography if Lua didn't already trigger one */
+        if (!st->has_scene_chore) {
+            (void)boot_play_scene_chore(st, "cs_enterStation");
         }
         if (st->has_scene_dlog) {
             /* Start on the first voiced dialogue line if available */
@@ -2297,6 +3590,8 @@ static void boot_switch_to_scene(twd_boot_loop_state_t *st, const char *scene_na
     if (boot_is_gameplay_3d(st, scene_name)) {
         boot_start_gameplay_scene(st, scene_name);
     } else {
+        boot_free_scene_lua(st);
+        st->chore_name[0] = '\0';
         if (st->has_scene_chore) {
             twd_chore_free(&st->scene_chore);
             st->has_scene_chore = 0;
@@ -2339,12 +3634,71 @@ static void boot_switch_to_scene(twd_boot_loop_state_t *st, const char *scene_na
 #endif
 }
 
+static void boot_draw_scene_item_3d(
+    twd_boot_loop_state_t *st,
+    twd_gfx_device_t *gfx,
+    const twd_boot_scene_item_t *it,
+    const twd_gfx_scene_env_t *cur_env,
+    uint32_t render_pass,
+    int *io_last_sky_mode,
+    uint32_t *io_last_pass,
+    const float cpos[3],
+    float cyaw,
+    float cpitch,
+    float cfov,
+    const uint8_t tint[4]) {
+    if (strncmp(it->agent_name, "fx_", 3u) == 0 && it->batch_tex_count == 0u) {
+        return;
+    }
+    if (it->is_sky != *io_last_sky_mode || render_pass != *io_last_pass) {
+        twd_gfx_scene_env_t pass_env = *cur_env;
+        pass_env.render_pass = render_pass;
+        if (it->is_sky) {
+            pass_env.unlit = 1;
+            if (pass_env.far_clip < 2500.0f) pass_env.far_clip = 2500.0f;
+        } else {
+            pass_env.unlit = 0;
+        }
+        twd_gfx_set_scene_env(gfx, &pass_env);
+        *io_last_sky_mode = it->is_sky;
+        *io_last_pass = render_pass;
+    }
+    const float *pal_ptr = NULL;
+    uint32_t pal_bones = 0u;
+    if (it->rig_index >= 0 && (uint32_t)it->rig_index < st->agent_rig_count &&
+        st->agent_rigs && it->mesh.bone_count > 0u) {
+        const twd_boot_agent_rig_t *rig = &st->agent_rigs[it->rig_index];
+        if (rig->has_skl && rig->pose_valid) {
+            if (!st->skin_palette) {
+                st->skin_palette =
+                    (float *)calloc(TWD_SKEL_MAX_BONES * 16u, sizeof(float));
+            }
+            if (st->skin_palette) {
+                twd_d3dmesh_build_skin_palette(
+                    &it->mesh, &rig->skl, rig->bone_world, st->skin_palette);
+                pal_ptr = st->skin_palette;
+                pal_bones = it->mesh.bone_count;
+            }
+        }
+    }
+    (void)twd_d3dmesh_draw_camera_gpu_mat(
+        gfx, &it->mesh, &it->gpu,
+        it->mat_map_count > 0u ? it->batch_mats : NULL,
+        it->mat_map_count,
+        cpos, cyaw, cpitch, cfov,
+        it->world_pos, it->has_rot ? it->world_rot : NULL, it->scale,
+        pal_ptr, pal_bones, tint);
+}
+
 static void boot_on_render(void *user, twd_gfx_device_t *gfx) {
     twd_boot_loop_state_t *st = (twd_boot_loop_state_t *)user;
     if (!st || !gfx) return;
 
     static const float boot_clear_rgba[4] = {0.06f, 0.07f, 0.09f, 1.0f};
-    twd_gfx_clear(gfx, boot_clear_rgba, 1.0f, 0u);
+    if (st->env_dirty) {
+        boot_refresh_scene_atmosphere(st);
+    }
+    twd_gfx_clear(gfx, st->env_valid ? st->clear_rgba : boot_clear_rgba, 1.0f, 0u);
     uint32_t dw = st->cfg.width ? st->cfg.width : 1280u;
     uint32_t dh = st->cfg.height ? st->cfg.height : 720u;
     float cam_x = 0.0f;
@@ -2384,8 +3738,30 @@ static void boot_on_render(void *user, twd_gfx_device_t *gfx) {
         const char *pri_sc = st->scenes ? twd_scene_mgr_primary_name(st->scenes) : NULL;
         int is_3d = boot_is_gameplay_3d(st, pri_sc);
         float cpos[3] = {0.0f, 0.0f, 5.0f};
-        float cyaw = 0.0f, cpitch = 0.0f;
-        if (is_3d) boot_get_scene_camera(st, cpos, &cyaw, &cpitch);
+        float cyaw = 0.0f, cpitch = 0.0f, cfov = 55.0f, cnear = 0.08f, cfar = 2000.0f;
+        twd_gfx_scene_env_t cur_env = st->scene_env;
+        int last_sky_mode = -1;
+        uint32_t last_pass = TWD_PASS_ALL;
+        uint32_t trans_idx[TWD_BOOT_MAX_SCENE_ITEMS];
+        float trans_dist2[TWD_BOOT_MAX_SCENE_ITEMS];
+        uint32_t trans_cnt = 0u;
+        if (is_3d) {
+            boot_get_scene_camera(st, cpos, &cyaw, &cpitch, &cfov, &cnear, &cfar);
+            twd_scene_t *psc_l = (st->scenes && pri_sc) ? twd_scene_mgr_find(st->scenes, pri_sc) : NULL;
+            if (psc_l && st->key_light_agent[0] != '\0') {
+                const twd_scene_agent_t *lag = twd_scene_find_agent(psc_l, st->key_light_agent);
+                if (lag) boot_extract_light_dir_from_agent(lag, psc_l, st->scene_env.light_dir);
+            }
+            cur_env = st->scene_env;
+            cur_env.near_clip = cnear;
+            cur_env.far_clip = cfar;
+            cur_env.cam_pos[0] = cpos[0];
+            cur_env.cam_pos[1] = cpos[1];
+            cur_env.cam_pos[2] = cpos[2];
+            cur_env.render_pass = TWD_PASS_OPAQUE;
+            cur_env.unlit = 0;
+            twd_gfx_set_scene_env(gfx, &cur_env);
+        }
         float ppu = (float)dh / 11.5f;
         for (uint32_t ii = 0u; ii < st->scene_item_count; ++ii) {
             const twd_boot_scene_item_t *it = &st->scene_items[ii];
@@ -2400,17 +3776,24 @@ static void boot_on_render(void *user, twd_gfx_device_t *gfx) {
                     continue;
                 }
             }
-            const uint8_t *tint = (st->selected_agent[0] != '\0' &&
-                                   strcmp(st->selected_agent, it->agent_name) == 0)
-                ? k_sel_tint : k_ui_tint;
+            int is_sel = (st->selected_agent[0] != '\0' &&
+                          strcmp(st->selected_agent, it->agent_name) == 0);
+            const uint8_t *tint = is_sel
+                ? k_sel_tint : (it->is_sky ? it->tint_rgba : k_ui_tint);
             if (is_3d) {
-                if (strncmp(it->agent_name, "fx_", 3u) == 0 && it->batch_tex_count == 0u) {
-                    continue;
+                if (it->has_translucent && trans_cnt < TWD_BOOT_MAX_SCENE_ITEMS) {
+                    float dx = it->world_pos[0] - cpos[0];
+                    float dy = it->world_pos[1] - cpos[1];
+                    float dz = it->world_pos[2] - cpos[2];
+                    trans_idx[trans_cnt] = ii;
+                    trans_dist2[trans_cnt] = dx * dx + dy * dy + dz * dz;
+                    trans_cnt++;
                 }
-                (void)twd_d3dmesh_draw_camera_xform(
-                    gfx, &it->mesh, (const twd_gfx_texture_t *const *)it->batch_tex,
-                    it->batch_tex_count, cpos, cyaw, cpitch, 55.0f,
-                    it->world_pos, it->has_rot ? it->world_rot : NULL, it->scale, tint);
+                if (it->has_opaque) {
+                    boot_draw_scene_item_3d(
+                        st, gfx, it, &cur_env, TWD_PASS_OPAQUE,
+                        &last_sky_mode, &last_pass, cpos, cyaw, cpitch, cfov, tint);
+                }
             } else {
                 float sx = (float)dw * 0.5f + (it->world_pos[0] - cam_x) * ppu;
                 float sy = (float)dh * 0.5f - (it->world_pos[1] - cam_y) * ppu;
@@ -2418,6 +3801,38 @@ static void boot_on_render(void *user, twd_gfx_device_t *gfx) {
                 (void)twd_d3dmesh_draw_shaded(
                     gfx, &it->mesh, it->batch_tex[0], sx, sy, ppu * 3.0f * sc, tint);
             }
+        }
+        if (is_3d && trans_cnt > 0u) {
+            for (uint32_t ti = 1u; ti < trans_cnt; ++ti) {
+                uint32_t key_idx = trans_idx[ti];
+                float key_d2 = trans_dist2[ti];
+                uint32_t j = ti;
+                while (j > 0u && trans_dist2[j - 1u] < key_d2) {
+                    trans_idx[j] = trans_idx[j - 1u];
+                    trans_dist2[j] = trans_dist2[j - 1u];
+                    j--;
+                }
+                trans_idx[j] = key_idx;
+                trans_dist2[j] = key_d2;
+            }
+            for (uint32_t ti = 0u; ti < trans_cnt; ++ti) {
+                const twd_boot_scene_item_t *it = &st->scene_items[trans_idx[ti]];
+                int is_sel = (st->selected_agent[0] != '\0' &&
+                              strcmp(st->selected_agent, it->agent_name) == 0);
+                const uint8_t *tint = is_sel
+                    ? k_sel_tint : (it->is_sky ? it->tint_rgba : k_ui_tint);
+                boot_draw_scene_item_3d(
+                    st, gfx, it, &cur_env, TWD_PASS_TRANSLUCENT,
+                    &last_sky_mode, &last_pass, cpos, cyaw, cpitch, cfov, tint);
+            }
+        }
+        if (is_3d && (last_sky_mode == 1 || last_pass != TWD_PASS_ALL)) {
+            cur_env.render_pass = TWD_PASS_ALL;
+            cur_env.unlit = 0;
+            twd_gfx_set_scene_env(gfx, &cur_env);
+        }
+        if (!is_3d) {
+            twd_gfx_set_scene_env(gfx, NULL);
         }
     } else if (st->has_boot_mesh) {
         static const uint8_t k_mesh_tint[4] = {245u, 225u, 190u, 255u};
@@ -2667,6 +4082,128 @@ static void boot_on_render(void *user, twd_gfx_device_t *gfx) {
 #endif
 }
 
+static void boot_dump_skeletal_audit(twd_boot_loop_state_t *st) {
+    if (!st) return;
+    const char *pri = st->scenes ? twd_scene_mgr_primary_name(st->scenes) : NULL;
+    twd_scene_t *psc = pri ? twd_scene_mgr_find(st->scenes, pri) : NULL;
+    printf("[SKEL-AUDIT] scene='%s' agents=%u items=%u rigs=%u anm_cache=%u has_chore=%d chore_len=%.2fs clips=%u time=%.2fs\n",
+           pri ? pri : "",
+           psc ? psc->agent_count : 0u,
+           st->scene_item_count,
+           st->agent_rig_count,
+           st->anm_cache_count,
+           st->has_scene_chore,
+           st->has_scene_chore ? st->scene_chore.length_sec : 0.0f,
+           st->has_scene_chore ? st->scene_chore.clip_count : 0u,
+           st->chore_time_s);
+
+    for (uint32_t ri = 0u; ri < st->agent_rig_count; ++ri) {
+        const twd_boot_agent_rig_t *rig = &st->agent_rigs[ri];
+        twd_pose_bone_t rest[TWD_SKEL_MAX_BONES];
+        uint32_t moved = 0u;
+        if (rig->has_skl) {
+            twd_skeleton_init_rest_pose(&rig->skl, rest);
+            for (uint32_t bi = 0u; bi < rig->skl.bone_count; ++bi) {
+                float dp = fabsf(rig->poses[bi].pos[0] - rest[bi].pos[0]) +
+                           fabsf(rig->poses[bi].pos[1] - rest[bi].pos[1]) +
+                           fabsf(rig->poses[bi].pos[2] - rest[bi].pos[2]);
+                float dq = fabsf(rig->poses[bi].quat[0] - rest[bi].quat[0]) +
+                           fabsf(rig->poses[bi].quat[1] - rest[bi].quat[1]) +
+                           fabsf(rig->poses[bi].quat[2] - rest[bi].quat[2]) +
+                           fabsf(rig->poses[bi].quat[3] - rest[bi].quat[3]);
+                if (dp > 1e-4f || dq > 1e-4f) moved++;
+            }
+        }
+        twd_chore_active_clip_t active[16];
+        uint32_t ac = st->has_scene_chore
+            ? twd_chore_sample_agent_clips(&st->scene_chore, rig->agent_name, st->chore_time_s, active, 16u)
+            : 0u;
+        printf("  RIG[%u] agent='%s' skl=%d bones=%u pose_valid=%d moved_bones=%u active_clips=%u\n",
+               ri, rig->agent_name, rig->has_skl, rig->skl.bone_count, rig->pose_valid, moved, ac);
+        for (uint32_t ci = 0u; ci < ac; ++ci) {
+            const twd_anm_t *anm = boot_find_or_load_anm(st, active[ci].clip);
+            printf("    CLIP[%u] res='%s' crc=0x%016llx t=%.2f w=%.2f loop=%d anm_loaded=%d name='%s' bones=%u dur=%.2fs\n",
+                   ci, active[ci].clip->res_name, (unsigned long long)active[ci].clip->res_crc,
+                   active[ci].local_time_sec, active[ci].weight, active[ci].clip->loop,
+                   anm ? 1 : 0, anm ? anm->name : "",
+                   anm ? anm->cspk2.bone_count : 0u, anm ? anm->length_sec : 0.0f);
+        }
+    }
+
+    uint32_t unrigged_skinned = 0u;
+    for (uint32_t ii = 0u; ii < st->scene_item_count; ++ii) {
+        const twd_boot_scene_item_t *it = &st->scene_items[ii];
+        if (!it->active) continue;
+        if (it->mesh.bone_count > 0u) {
+            uint32_t matched = 0u;
+            if (it->rig_index >= 0 && (uint32_t)it->rig_index < st->agent_rig_count && it->mesh.bone_crcs) {
+                const twd_skeleton_t *skl = &st->agent_rigs[it->rig_index].skl;
+                for (uint32_t bi = 0u; bi < it->mesh.bone_count; ++bi) {
+                    if (twd_skeleton_find_bone(skl, it->mesh.bone_crcs[bi]) >= 0) matched++;
+                }
+            } else {
+                unrigged_skinned++;
+            }
+            printf("  MESH[%u] agent='%s' mesh='%s' bones=%u matched=%u rig=%d bi=%d bw=%d verts=%u tex=%u\n",
+                   ii, it->agent_name, it->mesh.name, it->mesh.bone_count, matched, it->rig_index,
+                   it->mesh.blend_indices != NULL ? 1 : 0,
+                   it->mesh.blend_weights != NULL ? 1 : 0,
+                   it->mesh.vertex_count, it->batch_tex_count);
+        }
+        if (it->attach_bone_crc != 0ULL) {
+            int32_t pr = boot_find_rig_index(st, it->parent_name);
+            int pbone = (pr >= 0 && st->agent_rigs[pr].has_skl)
+                ? twd_skeleton_find_bone(&st->agent_rigs[pr].skl, it->attach_bone_crc) : -1;
+            printf("  ATTACH[%u] child='%s' parent='%s' bone_crc=0x%016llx prig=%d pbone=%d wpos=(%.2f,%.2f,%.2f)\n",
+                   ii, it->agent_name, it->parent_name, (unsigned long long)it->attach_bone_crc,
+                   pr, pbone, it->world_pos[0], it->world_pos[1], it->world_pos[2]);
+        }
+    }
+    if (unrigged_skinned > 0u) {
+        printf("  WARNING: unrigged_skinned_meshes=%u\n", unrigged_skinned);
+    }
+    fflush(stdout);
+}
+
+static void boot_dump_backbuffer_ppm(twd_gfx_device_t *gfx, const char *path) {
+    if (!gfx || !path || path[0] == '\0') return;
+    twd_gfx_stats_t gs;
+    memset(&gs, 0, sizeof(gs));
+    twd_gfx_get_stats(gfx, &gs);
+    uint32_t bw = gs.width, bh = gs.height;
+    if (bw == 0u || bh == 0u) return;
+    size_t rgba_len = (size_t)bw * (size_t)bh * 4u;
+    uint8_t *bb = (uint8_t *)malloc(rgba_len);
+    if (!bb) return;
+    if (twd_gfx_readback_rgba(gfx, bb, bw, bh) != 0) {
+        free(bb);
+        return;
+    }
+    size_t rgb_len = (size_t)bw * (size_t)bh * 3u;
+    uint8_t *rgb = (uint8_t *)malloc(rgb_len);
+    if (!rgb) {
+        free(bb);
+        return;
+    }
+    for (size_t i = 0u, n = (size_t)bw * (size_t)bh; i < n; ++i) {
+        rgb[i * 3u + 0u] = bb[i * 4u + 0u];
+        rgb[i * 3u + 1u] = bb[i * 4u + 1u];
+        rgb[i * 3u + 2u] = bb[i * 4u + 2u];
+    }
+    free(bb);
+    char hdr[64];
+    int hl = snprintf(hdr, sizeof(hdr), "P6\n%u %u\n255\n", bw, bh);
+    if (hl > 0) {
+        twd_file_t f;
+        if (twd_file_open(path, TWD_FILE_OPEN_WRITE | TWD_FILE_CREATE, &f) == 0) {
+            (void)twd_file_write(&f, hdr, (size_t)hl);
+            (void)twd_file_write(&f, rgb, rgb_len);
+            (void)twd_file_close(&f);
+        }
+    }
+    free(rgb);
+}
+
 static void boot_on_shutdown(void *user) {
     twd_boot_loop_state_t *st = (twd_boot_loop_state_t *)user;
     if (!st) return;
@@ -2884,6 +4421,13 @@ int twd_game_boot_run(const twd_boot_config_t *cfg, twd_boot_stats_t *out_stats)
         if (boot_buf) twd_asset_free(boot_buf);
     }
     if (st.scenes) {
+        char env_scene[128];
+        const char *init_scene = (def_cfg.initial_scene && def_cfg.initial_scene[0] != '\0')
+            ? def_cfg.initial_scene
+            : ((twd_getenv("TWD_BOOT_SCENE", env_scene, sizeof(env_scene)) > 0) ? env_scene : NULL);
+        if (init_scene && init_scene[0] != '\0') {
+            (void)twd_scene_mgr_open(st.scenes, init_scene);
+        }
         if (twd_scene_mgr_scene_count(st.scenes) == 0u) {
             size_t usz = 0u;
             void *ubuf = twd_asset_read_alloc("ui_boot.scene", &usz);
@@ -2912,11 +4456,22 @@ int twd_game_boot_run(const twd_boot_config_t *cfg, twd_boot_stats_t *out_stats)
     st.cfg.height = h;
     st.stats = &local_stats;
 
-    st.win = twd_window_create("The Walking Dead: The Final Season", 64, 64, (int)w, (int)h, 0u);
+    uint32_t win_style = 0u;
+#ifdef _WIN32
+    if (def_cfg.preferred_backend == TWD_GFX_BACKEND_GLES3 && !twd_android_get_native_window()) {
+        win_style |= TWD_WINDOW_NATIVE_GL;
+    }
+#endif
+    st.win = twd_window_create("The Walking Dead: The Final Season", 64, 64, (int)w, (int)h, win_style);
+    if ((win_style & TWD_WINDOW_NATIVE_GL) != 0u) {
+        twd_window_show(st.win, 1);
+    }
     if (def_cfg.preferred_backend >= 0) {
         twd_gfx_desc_t gdesc;
         memset(&gdesc, 0, sizeof(gdesc));
-        gdesc.native_window = twd_android_get_native_window() ? twd_android_get_native_window() : (void *)st.win;
+        gdesc.native_window = twd_android_get_native_window()
+            ? twd_android_get_native_window()
+            : (twd_window_native_handle(st.win) ? twd_window_native_handle(st.win) : (void *)st.win);
         gdesc.width = w;
         gdesc.height = h;
         gdesc.preferred_backend = def_cfg.preferred_backend;
@@ -3014,6 +4569,9 @@ int twd_game_boot_run(const twd_boot_config_t *cfg, twd_boot_stats_t *out_stats)
                 boot_exec_menu_main(&st);
             }
             boot_populate_scene_items(&st);
+            if (boot_is_gameplay_3d(&st, local_stats.active_scene)) {
+                boot_start_gameplay_scene(&st, local_stats.active_scene);
+            }
 
             if (st.scene_item_count == 0u) {
                 const char *mesh_cand[4] = {NULL, "ui_boot.d3dmesh", "ui_boot_logoTTG.d3dmesh", "ui_boot_logoSkybound.d3dmesh"};
@@ -3108,6 +4666,16 @@ int twd_game_boot_run(const twd_boot_config_t *cfg, twd_boot_stats_t *out_stats)
 #endif
     }
 
+    if (def_cfg.audit_skeletal) {
+        boot_dump_skeletal_audit(&st);
+    }
+    if (def_cfg.dump_ppm_path && def_cfg.dump_ppm_path[0] != '\0' && st.gfx) {
+        if (twd_gfx_has_gl_dispatch(st.gfx)) {
+            boot_on_render(&st, st.gfx);
+        }
+        boot_dump_backbuffer_ppm(st.gfx, def_cfg.dump_ppm_path);
+    }
+
     /* 6. Ordered shutdown */
     if (st.music_thread_started) {
         (void)twd_thread_join(&st.music_thread, NULL);
@@ -3118,6 +4686,17 @@ int twd_game_boot_run(const twd_boot_config_t *cfg, twd_boot_stats_t *out_stats)
     st.scene_items = NULL;
     free(st.tex_cache);
     st.tex_cache = NULL;
+    free(st.agent_rigs);
+    st.agent_rigs = NULL;
+    if (st.anm_cache) {
+        for (uint32_t ai = 0u; ai < st.anm_cache_count; ++ai) {
+            if (st.anm_cache[ai].valid) twd_anm_free(&st.anm_cache[ai].anm);
+        }
+        free(st.anm_cache);
+        st.anm_cache = NULL;
+    }
+    free(st.skin_palette);
+    st.skin_palette = NULL;
     if (st.has_boot_mesh) {
         twd_d3dmesh_gpu_free(&st.boot_mesh_gpu);
         twd_d3dmesh_free(&st.boot_mesh);
@@ -3126,6 +4705,7 @@ int twd_game_boot_run(const twd_boot_config_t *cfg, twd_boot_stats_t *out_stats)
     if (st.has_menu_font) twd_font_free(&st.menu_font);
     if (st.has_boot_landb) twd_landb_free(&st.boot_landb);
     if (st.has_menu_landb) twd_landb_free(&st.menu_landb);
+    boot_free_scene_lua(&st);
     if (st.has_scene_chore) twd_chore_free(&st.scene_chore);
     if (st.has_scene_dlog) twd_dlog_free(&st.scene_dlog);
     if (st.has_scene_landb) twd_landb_free(&st.scene_landb);
